@@ -2,6 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import Mods from './Mods.jsx'
 import Updates from './Updates.jsx'
 import { createPresenceService } from './presenceService.js'
+import brandMark from './assets/brand-mark.svg'
+import heroWorld from './assets/voxel-hero.svg'
+import newsUpdate from './assets/news-update.svg'
+import avatarBuilder from './assets/avatar-builder.svg'
+import avatarWanderer from './assets/avatar-wanderer.svg'
+import avatarSentinel from './assets/avatar-sentinel.svg'
 
 const api = window.launcher
 const TABS = [
@@ -22,6 +28,18 @@ function useStored(key, initial) {
 const Icon = ({ d }) => (
   <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
 )
+
+const friendAvatarPool = [avatarBuilder, avatarWanderer, avatarSentinel]
+const defaultFriendAvatars = {
+  'friend-steve': avatarBuilder,
+  'friend-alex': avatarWanderer,
+  'friend-minecrafter': avatarSentinel
+}
+const friendAvatarFor = (friend) => {
+  if (defaultFriendAvatars[friend.id]) return defaultFriendAvatars[friend.id]
+  const hash = Array.from(friend.nick.toLowerCase()).reduce((value, char) => (value * 31 + char.charCodeAt(0)) >>> 0, 7)
+  return friendAvatarPool[hash % friendAvatarPool.length]
+}
 
 export default function App() {
   const [tab, setTab] = useState('play')
@@ -219,7 +237,10 @@ export default function App() {
   return (
     <div className="h-screen flex flex-col">
       <header className="drag h-10 flex items-center justify-between pl-4 border-b border-white/5">
-        <span className="font-display font-bold tracking-wide">RED <span className="text-neon">LAUNCHER</span></span>
+        <span className="brand-lockup">
+          <img src={brandMark} alt="" />
+          <span className="font-display font-bold tracking-wide">RED <span className="text-neon">LAUNCHER</span></span>
+        </span>
         {update && ['downloading', 'downloaded'].includes(update.state) && (
           <div className="no-drag flex items-center gap-3 text-sm">
             {update.state === 'downloading'
@@ -284,7 +305,10 @@ export default function App() {
 
         <main className="stage flex-1 overflow-y-auto p-8">
           {tab === 'play' && (
-            <div className="min-h-full flex flex-col justify-end gap-6">
+            <div className="home-page min-h-full flex flex-col justify-end gap-6">
+              <div className="home-world" aria-hidden="true">
+                <img src={heroWorld} alt="" />
+              </div>
               <div>
                 <h1 className="font-display text-7xl font-bold">{version || '…'}</h1>
                 <p className="text-zinc-400 mt-1">Java Edition, игрок {nick}</p>
@@ -312,7 +336,8 @@ export default function App() {
               <div className="home-bottom-grid">
                 <section className="glass news-card">
                   <div className="news-accent" />
-                  <div>
+                  <img className="news-illustration" src={newsUpdate} alt="" aria-hidden="true" />
+                  <div className="news-copy">
                     <p className="section-eyebrow">Новости лаунчера</p>
                     <h2 className="section-title">Что нового</h2>
                     <p className="text-sm text-zinc-400 mt-2">Обновлены версии Minecraft и улучшена работа модов.</p>
@@ -341,7 +366,7 @@ export default function App() {
                       return (
                         <div key={friend.id} className="friend-row">
                           <span className={`friend-avatar ${friend.status}`}>
-                            {friend.status === 'offline' ? <b>{friend.nick.slice(0, 1).toUpperCase()}</b> : <img src={`https://mc-heads.net/avatar/${encodeURIComponent(friend.nick)}/40`} alt="" onError={(e) => { e.currentTarget.style.display = 'none' }} />}
+                            <img src={friendAvatarFor(friend)} alt="" onError={(e) => { e.currentTarget.style.display = 'none' }} />
                             <b className="friend-fallback">{friend.nick.slice(0, 1).toUpperCase()}</b>
                             <i className={`status-dot ${friend.status}`} />
                           </span>

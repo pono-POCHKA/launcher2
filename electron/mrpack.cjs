@@ -157,13 +157,26 @@ async function extractOverrides(filePath, gameDirectory, sourcePrefix, remaining
           return fail(new Error('Файлы overrides превышают лимит импорта 2 GiB'))
         }
         total += entry.uncompressedSize
-        fsp.mkdir(path.dirname(output), { recursive: true }).then(() => {
+        fsp.mkdir(path.dirname(output), { recursive: true }).then(async () => {
+          try {
+            await fsp.lstat(output)
+            zip.readEntry()
+            return
+          } catch (error) {
+            if (error.code !== 'ENOENT') return fail(error)
+          }
           zip.openReadStream(entry, (error, stream) => {
             if (error) return fail(error)
-            pipeline(stream, createWriteStream(output)).then(() => {
+            pipeline(stream, createWriteStream(output, { flags: 'wx' })).then(() => {
               onProgress?.({ phase: 'overrides', completed: count, total: MAX_FILES })
               zip.readEntry()
-            }, fail)
+            }, (streamError) => {
+              if (streamError.code === 'EEXIST') {
+                zip.readEntry()
+              } else {
+                fail(streamError)
+              }
+            })
           })
         }, fail)
       } catch (error) {
@@ -202,10 +215,12 @@ async function installMrpack(filePath, profile, gameDirectory, onProgress) {
       try { return new URL(value).protocol === 'https:' } catch { return false }
     })
     if (!downloadUrl) throw new Error(`Нет HTTPS-ссылки для файла ${file.path}`)
-    await downloadFile(downloadUrl, destination, {
+    const installed = await downloadFile(downloadUrl, destination, {
       sha1: file.hashes.sha1,
       sha512: file.hashes.sha512,
       maxBytes: file.fileSize,
+      expectedBytes: file.fileSize,
+      overwrite: false,
       onProgress: (done, size) => onProgress?.({
         phase: 'downloads',
         name: path.basename(destination),
@@ -215,12 +230,7 @@ async function installMrpack(filePath, profile, gameDirectory, onProgress) {
         size
       })
     })
-    const actualSize = (await fsp.stat(destination)).size
-    if (actualSize !== file.fileSize) {
-      await fsp.rm(destination, { force: true })
-      throw new Error(`Размер файла не совпадает с manifest: ${file.path}`)
-    }
-    completed++
+    if (installed) completed++
   }
   const loaderInfo = packLoader(manifest)
   return {

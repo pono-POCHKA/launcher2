@@ -146,7 +146,14 @@ export default function App() {
     const revision = ++configWriteRevisionRef.current
     const write = configWritesRef.current.catch(() => {}).then(() => api.saveLauncherConfig(next))
     configWritesRef.current = write
-    write.catch((error) => {
+    write.then((saved) => {
+      if (revision !== configWriteRevisionRef.current) return
+      setLauncherConfig(saved)
+      if (Object.hasOwn(patch, 'gameDirectory')) {
+        const savedProfile = saved.profiles.find((profile) => profile.id === activeProfile.id)
+        if (savedProfile) setGameDirectory(savedProfile.gameDirectory || '')
+      }
+    }).catch((error) => {
       if (revision === configWriteRevisionRef.current) setConfigError(String(error?.message || error))
     })
   }
@@ -757,7 +764,7 @@ export default function App() {
                 </div>
                 <p className="text-xs text-zinc-500">Ручная Java проверяется по версии, требуемой Mojang; при пустом поле лаунчер загрузит runtime с проверкой SHA-256.</p>
                 <div className="flex flex-wrap gap-2">
-                  <input value={gameDirectory} onChange={(event) => changeGameDirectory(event.target.value)} placeholder={`Папка профиля по умолчанию: ${version}-${loader}`} className="min-w-0 flex-1" />
+                  <input value={gameDirectory} onChange={(event) => changeGameDirectory(event.target.value)} placeholder="Папка профиля по умолчанию: %APPDATA%\\.bibil_aClient\\instances\\profiles\\<profile-id>" className="min-w-0 flex-1" />
                   <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" disabled={busy} onClick={chooseGameDirectory}>Обзор</button>
                   {gameDirectory && <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" disabled={busy} onClick={() => changeGameDirectory('')}>Сбросить</button>}
                 </div>

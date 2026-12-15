@@ -8,9 +8,14 @@ const { ModrinthClient } = require('./modrinth.cjs')
 const { Content } = require('./content.cjs')
 const { Updater } = require('./updater.cjs')
 const { MinecraftLauncher } = require('./minecraft.cjs')
-const { LauncherConfigStore } = require('./launcher-config.cjs')
+const { LauncherConfigStore, normalizeConfig } = require('./launcher-config.cjs')
 const { inspectPack, packLoader, installMrpack } = require('./mrpack.cjs')
 const { MicrosoftAuth, LOGIN_URL } = require('./microsoft-auth.cjs')
+const { isPathWithin, migrateGameData, migrateLegacyDefaultGameData, migrateLegacyUserData } = require('./persistence.cjs')
+
+const legacyUserDataDirectory = app.getPath('userData')
+const persistentUserDataDirectory = path.join(app.getPath('appData'), '.bibil_aClient')
+app.setPath('userData', persistentUserDataDirectory)
 
 const FALLBACK = ['26.4', '26.3', '1.21.1', '1.20.1']
 const LOADERS = ['vanilla', 'fabric', 'quilt', 'neoforge', 'forge']
@@ -23,7 +28,7 @@ const PRESETS = { // slug'и проектов на Modrinth
 }
 const splashHtml = `<body style="margin:0;height:100vh;display:grid;place-items:center;background:#0A0A0C;color:#FF1E27;font:700 28px Bahnschrift,sans-serif">RED LAUNCHER</body>`
 
-// Каждая связка «версия + загрузчик» получает свою папку игры
+// Игровые данные хранятся отдельно от версии и загрузчика.
 const paths = {
   instances: path.join(app.getPath('userData'), 'instances'),
   instanceDir({ version, loader, profileId, gameDirectory }) {
@@ -32,11 +37,11 @@ const paths = {
       if (!path.isAbsolute(gameDirectory)) throw new Error('Папка игры должна быть абсолютным путём')
       return path.resolve(gameDirectory)
     }
-    if (profileId && profileId !== 'default') {
+    if (profileId) {
       if (!/^[a-z0-9-]{1,48}$/.test(profileId)) throw new Error('Некорректный ID профиля')
       return path.join(this.instances, 'profiles', profileId)
     }
-    return path.join(this.instances, `${version}-${loader}`)
+    return path.join(this.instances, 'profiles', `unassigned-${version}-${loader}`)
   }
 }
 const configStore = new LauncherConfigStore(path.join(app.getPath('userData'), 'launcher-config.json'))
@@ -81,12 +86,54 @@ async function resolveInstance(input = {}) {
   const loader = String(input.loader || '')
   const profileId = input.profileId ? String(input.profileId) : ''
   if (!profileId) return { version, loader }
-  const config = await configStore.read()
+  const config = await readLauncherConfig()
   const profile = config.profiles.find((item) => item.id === profileId)
   if (!profile) throw new Error('Профиль не найден')
   if (version !== profile.version || loader !== profile.loader) throw new Error('Версия или загрузчик не совпадают с профилем')
   return { version, loader, profileId, gameDirectory: profile.gameDirectory }
 }
+function reportSkippedMigrationPath(source) {
+  console.warn(`Пропускаю символическую ссылку при переносе пользовательских данных: ${source}`)
+}
+
+async function prepareProfilePaths(value) {
+  const config = normalizeConfig(value)
+  let changed = false
+  const installDirectory = app.isPackaged ? path.dirname(app.getPath('exe')) : ''
+
+  for (const profile of config.profiles) {
+    if (profile.gameDirectory) {
+      const currentDirectory = path.resolve(profile.gameDirectory)
+      if (isPathWithin(legacyUserDataDirectory, currentDirectory)) {
+        const relative = path.relative(legacyUserDataDirectory, currentDirectory)
+        const destination = path.resolve(persistentUserDataDirectory, relative)
+        await migrateGameData(currentDirectory, destination, reportSkippedMigrationPath)
+        profile.gameDirectory = destination
+        changed = true
+      } else if (installDirectory && isPathWithin(installDirectory, currentDirectory)) {
+        const destination = path.join(paths.instances, 'profiles', `preserved-${profile.id}`)
+        await migrateGameData(currentDirectory, destination, reportSkippedMigrationPath)
+        profile.gameDirectory = destination
+        changed = true
+      }
+    } else if (profile.id === 'default') {
+      await migrateLegacyDefaultGameData(
+        paths.instances,
+        paths.instanceDir(profile),
+        path.join(persistentUserDataDirectory, '.migrations', 'default-game-data-v1'),
+        profile,
+        reportSkippedMigrationPath
+      )
+    }
+  }
+  return { config, changed }
+}
+
+async function readLauncherConfig() {
+  const { config, changed } = await prepareProfilePaths(await configStore.read())
+  return changed ? configStore.save(config) : config
+}
+
 async function syncProfileSettings(config, profileId = config.activeProfileId) {
   const profile = config.profiles.find((item) => item.id === profileId)
   if (!profile) throw new Error('Профиль для синхронизации настроек не найден')
@@ -94,13 +141,33 @@ async function syncProfileSettings(config, profileId = config.activeProfileId) {
   await fsp.mkdir(directory, { recursive: true })
   const destination = path.join(directory, 'launcher-profile.json')
   const temporary = `${destination}.${process.pid}.${crypto.randomBytes(5).toString('hex')}.tmp`
+  let existing = {}
+  try {
+    const raw = await fsp.readFile(destination, 'utf8')
+    if (Buffer.byteLength(raw, 'utf8') > 2 * 1024 * 1024) {
+      throw new Error('Существующий launcher-profile.json превышает лимит 2 MiB')
+    }
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Существующий launcher-profile.json имеет неверный формат')
+    }
+    existing = parsed
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
   const document = {
+    ...existing,
     schemaVersion: 1,
     profileId: profile.id,
     version: profile.version,
     loader: profile.loader,
     preset: config.presets[profile.id] || 'Custom Preset',
-    serverConfigs: config.serverConfigs
+    serverConfigs: {
+      ...(existing.serverConfigs && typeof existing.serverConfigs === 'object' && !Array.isArray(existing.serverConfigs)
+        ? existing.serverConfigs
+        : {}),
+      ...config.serverConfigs
+    }
   }
   try {
     await fsp.writeFile(temporary, JSON.stringify(document, null, 2), { encoding: 'utf8', flag: 'wx' })
@@ -111,7 +178,8 @@ async function syncProfileSettings(config, profileId = config.activeProfileId) {
   }
 }
 async function saveLauncherConfig(config) {
-  const saved = await configStore.save(config)
+  const prepared = await prepareProfilePaths(config)
+  const saved = await configStore.save(prepared.config)
   await syncProfileSettings(saved)
   return saved
 }
@@ -146,7 +214,7 @@ handle('mc:versions', async () => {
 })
 
 handle('mc:launch', async (options = {}) => {
-  const config = await configStore.read()
+  const config = await readLauncherConfig()
   const requestedProfileId = String(options.profileId || config.activeProfileId)
   const profile = config.profiles.find((item) => item.id === requestedProfileId)
   if (!profile) throw new Error('Профиль запуска не найден')
@@ -238,7 +306,7 @@ handle('modpack:import', async () => {
   const filePath = selected.filePaths[0]
   const manifest = await inspectPack(filePath)
   const loaderInfo = packLoader(manifest)
-  const config = await configStore.read()
+  const config = await readLauncherConfig()
   if (config.profiles.length >= 100) throw new Error('Достигнут лимит в 100 профилей')
   const profile = {
     id: `pack-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
@@ -252,21 +320,27 @@ handle('modpack:import', async () => {
     gameDirectory: ''
   }
   const gameDirectory = paths.instanceDir(profile)
+  const stagingDirectory = `${gameDirectory}.import-${crypto.randomBytes(8).toString('hex')}`
   send('modpack:progress', { phase: 'preparing', message: `Подготовка профиля ${profile.name}` })
+  let stagingCreated = false
   try {
-    const result = await installMrpack(filePath, profile, gameDirectory, (progress) => send('modpack:progress', progress))
+    await fsp.mkdir(path.dirname(gameDirectory), { recursive: true })
+    await fsp.mkdir(stagingDirectory)
+    stagingCreated = true
+    const result = await installMrpack(filePath, profile, stagingDirectory, (progress) => send('modpack:progress', progress))
+    await fsp.rename(stagingDirectory, gameDirectory)
+    stagingCreated = false
     config.profiles.push(profile)
     config.activeProfileId = profile.id
-    await configStore.save(config)
-    await syncProfileSettings(config, profile.id)
-    return { profile, result, config }
+    const saved = await saveLauncherConfig(config)
+    return { profile: saved.profiles.find((item) => item.id === profile.id), result, config: saved }
   } catch (error) {
-    await fsp.rm(gameDirectory, { recursive: true, force: true }).catch(() => {})
+    if (stagingCreated) await fsp.rm(stagingDirectory, { recursive: true, force: true })
     throw error
   }
 })
 
-handle('launcher:config:get', () => configStore.read())
+handle('launcher:config:get', () => readLauncherConfig())
 handle('launcher:config:save', (config) => saveLauncherConfig(config))
 handle('launcher:config:import', async () => {
   const selected = await dialog.showOpenDialog(win, {
@@ -275,8 +349,8 @@ handle('launcher:config:import', async () => {
     filters: [{ name: 'JSON configuration', extensions: ['json'] }]
   })
   if (selected.canceled || !selected.filePaths[0]) return { canceled: true }
-  const config = await configStore.importFile(selected.filePaths[0])
-  await syncProfileSettings(config)
+  const imported = await configStore.importFile(selected.filePaths[0])
+  const config = await saveLauncherConfig(imported)
   return { canceled: false, config }
 })
 handle('launcher:config:export', async () => {
@@ -336,9 +410,27 @@ handle('update:check', () => updater.check())
 handle('update:install', () => updater.install())
 
 app.whenReady().then(() => {
-  updater = new Updater()
-  updater.on('state', (s) => send('update:state', s))
-  for (const c of Object.values(content)) c.on('progress', (p) => send('content:progress', p))
-  createWindow()
+  return (async () => {
+    try {
+      await migrateLegacyUserData(
+        legacyUserDataDirectory,
+        persistentUserDataDirectory,
+        path.join(persistentUserDataDirectory, '.migrations', 'user-data-v1'),
+        reportSkippedMigrationPath
+      )
+      const { config, changed } = await prepareProfilePaths(await configStore.read())
+      if (changed) await configStore.save(config)
+      updater = new Updater()
+      updater.on('state', (s) => send('update:state', s))
+      for (const c of Object.values(content)) c.on('progress', (p) => send('content:progress', p))
+      createWindow()
+    } catch (error) {
+      dialog.showErrorBox(
+        'Не удалось сохранить данные RED LAUNCHER',
+        `Лаунчер остановлен, чтобы не открыть пустой профиль и не перезаписать пользовательские данные.\n\n${error.message}`
+      )
+      app.quit()
+    }
+  })()
 })
 app.on('window-all-closed', () => app.quit())

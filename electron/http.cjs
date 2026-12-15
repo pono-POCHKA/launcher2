@@ -56,8 +56,18 @@ async function hashFile(file, algo) {
 }
 
 /** Скачивает в .part, сверяет хэш и только потом переименовывает */
-async function downloadFile(url, dest, { sha1, sha512, maxBytes, allowedHosts, onProgress } = {}) {
+async function downloadFile(url, dest, {
+  sha1, sha512, maxBytes, expectedBytes, allowedHosts, overwrite = true, onProgress
+} = {}) {
   await fsp.mkdir(path.dirname(dest), { recursive: true })
+  if (!overwrite) {
+    try {
+      await fsp.lstat(dest)
+      return false
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
   const tmp = dest + '.part'
   const res = await request(url, { timeout: 60000 })
   if (!res.ok) throw new HttpError(res.status, url)
@@ -88,7 +98,24 @@ async function downloadFile(url, dest, { sha1, sha512, maxBytes, allowedHosts, o
         throw new Error(`Контрольная сумма ${algo} не совпала, файл повреждён`)
       }
     }
-    await fsp.rename(tmp, dest)
+    if (Number.isSafeInteger(expectedBytes) && (await fsp.stat(tmp)).size !== expectedBytes) {
+      throw new Error('Размер файла не совпадает с manifest')
+    }
+    if (overwrite) {
+      await fsp.rename(tmp, dest)
+    } else {
+      try {
+        await fsp.link(tmp, dest)
+      } catch (error) {
+        if (error.code === 'EEXIST') {
+          await fsp.rm(tmp, { force: true })
+          return false
+        }
+        throw error
+      }
+      await fsp.rm(tmp, { force: true })
+    }
+    return true
   } catch (e) {
     await fsp.rm(tmp, { force: true })
     throw e

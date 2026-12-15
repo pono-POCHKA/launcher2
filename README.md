@@ -19,8 +19,9 @@
 Нажмите «Играть», чтобы лаунчер загрузил необходимые библиотеки и ресурсы, установил Java Runtime для выбранной версии и запустил Minecraft под указанным ником или подключённым Microsoft-аккаунтом. Для Microsoft OAuth нужен Client ID собственного публичного приложения, настроенного для личных аккаунтов и Xbox/Minecraft scopes; пароль лаунчер не запрашивает.
 
 ## Моды и ресурспаки
-Файлы лежат в `%APPDATA%/red-launcher/instances/<версия>-<загрузчик>/mods` и `/resourcepacks`.
-При запуске игры используйте эту папку как gameDirectory. В `electron/http.cjs` замените контакт в User-Agent (требование Modrinth).
+Данные лаунчера и профили по умолчанию хранятся отдельно от установки приложения в `%APPDATA%\\.bibil_aClient`; папка игры профиля — `instances\\profiles\\<profile-id>`. Здесь остаются `options.txt`, `servers.dat`, `saves`, `resourcepacks`, `shaderpacks`, `screenshots`, `config` и данные клиента. При первом запуске лаунчер копирует данные из прежнего Electron `userData` и старых version/loader папок, не перезаписывая существующие файлы; исходники миграции не удаляются. Пользовательская game directory вне папки установки остаётся на выбранном месте. Папка внутри установки приложения переносится в постоянную директорию профиля.
+
+Minecraft runtime, библиотеки и версии хранятся отдельно в `%APPDATA%\\.bibil_aClient\\minecraft`. Проверка SHA-1 ремонтирует только базовый клиентский JAR, не читает и не изменяет настройки и миры профиля. Установщик и `electron-updater` заменяют файлы приложения, а не `%APPDATA%\\.bibil_aClient`. В `electron/http.cjs` замените контакт в User-Agent (требование Modrinth).
 
 ## Minecraft client core и Fabric-мод
 Текущий лаунчер — Electron/React; `electron/main.cjs` связывает IPC, запуск Minecraft, Modrinth-контент и обновления, а `electron/minecraft.cjs` управляет установкой Java и процессом игры. UI хранит launcher-настройки в `localStorage`, а установленные моды и ресурспаки разделены по экземплярам игры.

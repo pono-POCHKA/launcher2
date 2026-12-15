@@ -7,7 +7,7 @@ const { Readable, Transform } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
 
 // Modrinth требует уникальный User-Agent с контактом: замените ссылку на свою
-const USER_AGENT = `red-launcher/${require('../package.json').version} (+https://github.com/YOUR_GITHUB_NAME/red-launcher)`
+const USER_AGENT = `red-launcher/${require('../package.json').version} (+https://github.com/pono-POCHKA/launcher2)`
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 class HttpError extends Error {

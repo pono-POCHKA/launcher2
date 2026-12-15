@@ -27,7 +27,8 @@
     "productName": "Red Launcher",
     "files": [
       "electron/**",
-      "dist/**"
+      "dist/**",
+      "package.json"
     ],
     "win": {
       "target": "nsis"
@@ -35,10 +36,14 @@
     "publish": [
       {
         "provider": "github",
-        "owner": "YOUR_GITHUB_NAME",
-        "repo": "red-launcher"
+        "owner": "pono-POCHKA",
+        "repo": "launcher2",
+        "releaseType": "release"
       }
-    ]
+    ],
+    "directories": {
+      "output": "release"
+    }
   },
   "dependencies": {
     "electron-updater": "^6"

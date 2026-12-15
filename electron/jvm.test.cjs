@@ -1,0 +1,6 @@
+const assert = require('node:assert')
+const { jvmArgs } = require('./jvm.cjs')
+assert(jvmArgs(8, '26.4').includes('-XX:+UseZGC'))
+assert(jvmArgs(8, '1.21.1').includes('-XX:+UseG1GC'))
+assert(jvmArgs(1, '26.4').includes('-Xms1G'))
+console.log('jvm ok')

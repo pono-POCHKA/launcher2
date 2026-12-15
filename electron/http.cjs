@@ -1,0 +1,83 @@
+'use strict'
+const fs = require('node:fs')
+const fsp = fs.promises
+const path = require('node:path')
+const crypto = require('node:crypto')
+const { Readable, Transform } = require('node:stream')
+const { pipeline } = require('node:stream/promises')
+
+// Modrinth требует уникальный User-Agent с контактом: замените ссылку на свою
+const USER_AGENT = `red-launcher/${require('../package.json').version} (+https://github.com/YOUR_GITHUB_NAME/red-launcher)`
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+class HttpError extends Error {
+  constructor(status, url, body) {
+    super(`HTTP ${status} (${new URL(url).host})${body ? `: ${String(body).slice(0, 200)}` : ''}`)
+    this.status = status
+  }
+}
+
+/** fetch с таймаутом и повторами (сеть, 429, 5xx) */
+async function request(url, { retries = 2, timeout = 30000, ...init } = {}) {
+  let lastErr
+  for (let i = 0; i <= retries; i++) {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), timeout)
+    try {
+      const res = await fetch(url, { ...init, headers: { 'User-Agent': USER_AGENT, ...init.headers }, signal: ctrl.signal })
+      if ((res.status === 429 || res.status >= 500) && i < retries) {
+        await sleep(Math.max((Number(res.headers.get('retry-after')) || 0) * 1000, 800 * (i + 1)))
+        continue
+      }
+      return res
+    } catch (e) {
+      lastErr = e
+      if (i < retries) await sleep(600 * (i + 1))
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  throw new Error(`Нет соединения с ${new URL(url).host}: ${lastErr?.message}`)
+}
+
+async function getJson(url, init = {}) {
+  const res = await request(url, init)
+  if (!res.ok) throw new HttpError(res.status, url, await res.text().catch(() => ''))
+  return res.json()
+}
+
+const postJson = (url, body) =>
+  getJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+
+async function hashFile(file, algo) {
+  const h = crypto.createHash(algo)
+  for await (const chunk of fs.createReadStream(file)) h.update(chunk)
+  return h.digest('hex')
+}
+
+/** Скачивает в .part, сверяет хэш и только потом переименовывает */
+async function downloadFile(url, dest, { sha1, sha512, onProgress } = {}) {
+  await fsp.mkdir(path.dirname(dest), { recursive: true })
+  const tmp = dest + '.part'
+  const res = await request(url, { timeout: 60000 })
+  if (!res.ok) throw new HttpError(res.status, url)
+  const total = Number(res.headers.get('content-length')) || 0
+  let done = 0
+  const counter = new Transform({
+    transform(chunk, _e, cb) { done += chunk.length; onProgress?.(done, total); cb(null, chunk) }
+  })
+  try {
+    await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(tmp))
+    for (const [algo, want] of [['sha1', sha1], ['sha512', sha512]]) {
+      if (want && (await hashFile(tmp, algo)).toLowerCase() !== want.toLowerCase()) {
+        throw new Error(`Контрольная сумма ${algo} не совпала, файл повреждён`)
+      }
+    }
+    await fsp.rename(tmp, dest)
+  } catch (e) {
+    await fsp.rm(tmp, { force: true })
+    throw e
+  }
+}
+
+module.exports = { request, getJson, postJson, downloadFile, hashFile, HttpError }

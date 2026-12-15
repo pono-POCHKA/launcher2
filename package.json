@@ -1,12 +1,12 @@
 {
   "name": "red-launcher",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "Custom Minecraft launcher",
   "author": "you",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on tcp:127.0.0.1:5173 && electron .\"",
-    "test": "node electron/jvm.test.cjs && node electron/content.test.cjs",
+    "test": "node electron/jvm.test.cjs && node electron/content.test.cjs && node electron/minecraft.test.cjs && node electron/updater-error.test.cjs",
     "dist": "vite build && electron-builder --win",
     "release": "vite build && electron-builder --win --publish always"
   },
@@ -46,6 +46,8 @@
     }
   },
   "dependencies": {
-    "electron-updater": "^6"
+    "electron-updater": "^6",
+    "minecraft-launcher-core": "^3.18.2",
+    "yauzl": "^2.10.0"
   }
 }

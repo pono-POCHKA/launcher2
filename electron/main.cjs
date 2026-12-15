@@ -6,6 +6,7 @@ const { jvmArgs } = require('./jvm.cjs')
 const { ModrinthClient } = require('./modrinth.cjs')
 const { Content } = require('./content.cjs')
 const { Updater } = require('./updater.cjs')
+const { MinecraftLauncher } = require('./minecraft.cjs')
 
 const FALLBACK = ['26.4', '26.3', '1.21.1', '1.20.1']
 const LOADERS = ['vanilla', 'fabric', 'quilt', 'neoforge', 'forge']
@@ -28,8 +29,14 @@ const content = {
   mods: new Content({ paths, modrinth, kind: 'mods' }),
   resourcepacks: new Content({ paths, modrinth, kind: 'resourcepacks' })
 }
+const minecraft = new MinecraftLauncher({
+  userDataPath: app.getPath('userData'),
+  getGameDirectory: (version, loader) => paths.instanceDir({ version, loader })
+})
 let win, updater
 const send = (ch, p) => { if (win && !win.isDestroyed()) win.webContents.send(ch, p) }
+minecraft.on('progress', (p) => send('mc:progress', p))
+minecraft.on('state', (s) => send('mc:game-state', s))
 
 function createWindow() {
   const splash = new BrowserWindow({ width: 360, height: 220, frame: false, resizable: false })
@@ -63,6 +70,18 @@ handle('mc:versions', async () => {
   } catch {
     return { list: FALLBACK, offline: true }
   }
+})
+
+handle('mc:launch', (options = {}) => minecraft.launch({
+  version: String(options.version || ''),
+  nick: String(options.nick || ''),
+  ram: Number(options.ram),
+  loader: String(options.loader || 'fabric')
+}))
+
+handle('mc:stop', () => {
+  minecraft.stop()
+  return { stopped: true }
 })
 
 // Моды и ресурспаки

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Mods from './Mods.jsx'
 import Updates from './Updates.jsx'
+import { createPresenceService } from './presenceService.js'
 
 const api = window.launcher
 const TABS = [
@@ -29,11 +30,98 @@ export default function App() {
   const [ram, setRam] = useStored('ram', 4)
   const [maxRam, setMaxRam] = useState(16)
   const [nick, setNick] = useStored('nick', 'Player')
+  const [accounts, setAccounts] = useStored('launcher.accounts', [{ id: 'default-player', nick: 'Player' }])
+  const [activeAccountId, setActiveAccountId] = useStored('launcher.activeAccount', 'default-player')
+  const [friends, setFriends] = useStored('launcher.friends', [
+    { id: 'friend-steve', nick: 'Steve', status: 'playing' },
+    { id: 'friend-alex', nick: 'Alex', status: 'online' },
+    { id: 'friend-minecrafter', nick: 'MineCrafter', status: 'offline' }
+  ])
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false)
+  const [accountModalOpen, setAccountModalOpen] = useState(false)
+  const [accountName, setAccountName] = useState('')
+  const [friendModalOpen, setFriendModalOpen] = useState(false)
+  const [friendName, setFriendName] = useState('')
+  const [friendStatus, setFriendStatus] = useState('offline')
   const [loader, setLoader] = useStored('loader', 'fabric')
   const [progress, setProgress] = useState(null)
+  const [launchStatus, setLaunchStatus] = useState('')
+  const [launchState, setLaunchState] = useState('idle')
   const [args, setArgs] = useState([])
   const [update, setUpdate] = useState(null)
   const nickOk = /^[A-Za-z0-9_]{3,16}$/.test(nick)
+  const activeAccount = accounts.find((account) => account.id === activeAccountId) || accounts[0]
+  const activeNick = activeAccount?.nick || nick
+  const onlineFriends = friends.filter((friend) => friend.status !== 'offline').length
+  const presenceRef = useRef(null)
+  const gameRunningRef = useRef(false)
+  const busy = launchState !== 'idle'
+
+  useEffect(() => {
+    if (!accounts.length) {
+      setAccounts([{ id: 'default-player', nick: 'Player' }])
+      setActiveAccountId('default-player')
+      setNick('Player')
+      return
+    }
+    if (!accounts.some((account) => account.id === activeAccountId)) {
+      setActiveAccountId(accounts[0].id)
+      setNick(accounts[0].nick)
+    }
+  }, [accounts, activeAccountId])
+
+  useEffect(() => {
+    const closeMenu = () => setAccountMenuOpen(false)
+    window.addEventListener('resize', closeMenu)
+    return () => window.removeEventListener('resize', closeMenu)
+  }, [])
+
+  useEffect(() => {
+    if (!activeNick) return
+    const service = createPresenceService({
+      onStatuses: (presence) => {
+        setFriends((current) => current.map((friend) => {
+          const remote = presence.find((item) => item.nick.toLowerCase() === friend.nick.toLowerCase())
+          return remote ? { ...friend, status: remote.status, detail: remote.detail } : friend
+        }))
+      }
+    })
+    presenceRef.current = service
+    service.start(activeNick)
+    const syncTimer = setInterval(() => {
+      service.sync(friends.map((friend) => friend.nick))
+    }, 20000)
+    const handleBeforeUnload = () => service.stop()
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => {
+      clearInterval(syncTimer)
+      window.removeEventListener('beforeunload', handleBeforeUnload)
+      service.stop()
+    }
+  }, [activeNick])
+
+  useEffect(() => {
+    presenceRef.current?.sync(friends.map((friend) => friend.nick))
+  }, [friends])
+
+  useEffect(() => {
+    const removeProgressListener = api.onLaunchProgress?.((state) => {
+      setProgress(state.percent)
+      setLaunchStatus(state.message)
+    })
+    const removeGameStateListener = api.onGameState?.((state) => {
+      const playing = state.status === 'playing'
+      gameRunningRef.current = playing
+      setLaunchState(playing ? 'playing' : 'idle')
+      setProgress(playing ? 100 : null)
+      setLaunchStatus(playing ? `Minecraft ${state.version} запущен` : (state.error || 'Готов к запуску'))
+      presenceRef.current?.update(playing ? 'playing' : 'online', playing ? `Minecraft ${state.version}` : '')
+    })
+    return () => {
+      removeProgressListener?.()
+      removeGameStateListener?.()
+    }
+  }, [])
 
   useEffect(() => {
     api.versions().then((v) => {
@@ -51,20 +139,82 @@ export default function App() {
 
   useEffect(() => { if (version) api.jvmArgs(ram, version).then(setArgs) }, [ram, version])
 
-  // демо-загрузка: здесь позже будут события от @xmcl/installer
-  const running = progress !== null && progress < 100
-  useEffect(() => {
-    if (!running) return
-    const t = setInterval(() => setProgress((p) => Math.min(100, p + 2)), 70)
-    return () => clearInterval(t)
-  }, [running])
+  const launchGame = async () => {
+    if (busy || !version || !nickOk) return
+    setLaunchState('launching')
+    setProgress(0)
+    setLaunchStatus('Подготовка Java Runtime')
+    try {
+      await api.launchMinecraft({ version, nick: activeNick, ram, loader })
+    } catch (error) {
+      setLaunchState('idle')
+      setProgress(null)
+      setLaunchStatus(String(error?.message || error).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
+      presenceRef.current?.update('online')
+    }
+  }
 
   const ramSlider = (
     <label className="block">
       <span className="flex justify-between text-sm text-zinc-400 mb-2">Память для игры <b className="text-white">{ram} ГБ</b></span>
-      <input type="range" min="2" max={maxRam} value={ram} onChange={(e) => setRam(+e.target.value)} />
+      <input type="range" min="2" max={maxRam} value={ram} disabled={busy} onChange={(e) => setRam(+e.target.value)} />
     </label>
   )
+
+  const switchAccount = (account) => {
+    setActiveAccountId(account.id)
+    setNick(account.nick)
+    presenceRef.current?.setUsername(account.nick)
+    presenceRef.current?.update(gameRunningRef.current ? 'playing' : 'online')
+    setAccountMenuOpen(false)
+  }
+
+  const updateActiveNick = (nextNick) => {
+    setNick(nextNick)
+    presenceRef.current?.setUsername(nextNick)
+    setAccounts((current) => current.map((account) =>
+      account.id === activeAccountId ? { ...account, nick: nextNick } : account
+    ))
+  }
+
+  const addAccount = (event) => {
+    event.preventDefault()
+    const nextNick = accountName.trim()
+    if (!/^[A-Za-z0-9_]{3,16}$/.test(nextNick)) return
+    if (accounts.some((account) => account.nick.toLowerCase() === nextNick.toLowerCase())) return
+    const account = { id: `account-${Date.now()}`, nick: nextNick }
+    setAccounts((current) => [...current, account])
+    setActiveAccountId(account.id)
+    setNick(nextNick)
+    setAccountName('')
+    setAccountModalOpen(false)
+  }
+
+  const deleteAccount = (accountId) => {
+    const nextAccounts = accounts.filter((account) => account.id !== accountId)
+    setAccounts(nextAccounts)
+    if (accountId === activeAccountId) {
+      const next = nextAccounts[0] || { id: 'default-player', nick: 'Player' }
+      setAccounts(nextAccounts.length ? nextAccounts : [next])
+      setActiveAccountId(next.id)
+      setNick(next.nick)
+    }
+  }
+
+  const addFriend = (event) => {
+    event.preventDefault()
+    const nextName = friendName.trim()
+    if (!nextName) return
+    setFriends((current) => [
+      ...current,
+      { id: `friend-${Date.now()}`, nick: nextName.slice(0, 16), status: friendStatus }
+    ])
+    setFriendName('')
+    setFriendStatus('offline')
+    setFriendModalOpen(false)
+  }
+
+  const removeFriend = (friendId) => setFriends((current) => current.filter((friend) => friend.id !== friendId))
 
   return (
     <div className="h-screen flex flex-col">
@@ -74,14 +224,51 @@ export default function App() {
           <div className="no-drag flex items-center gap-3 text-sm">
             {update.state === 'downloading'
               ? <span className="text-zinc-400">Обновление: {update.percent}%</span>
-              : <button disabled={running} onClick={api.installUpdate} className="px-3 py-1 rounded-lg bg-red/20 text-neon hover:bg-red/40 disabled:opacity-40">
-                  {running ? `Версия ${update.latest} готова, дождитесь конца загрузки` : `Перезапустить и обновить до ${update.latest}`}
+              : <button disabled={busy} onClick={api.installUpdate} className="px-3 py-1 rounded-lg bg-red/20 text-neon hover:bg-red/40 disabled:opacity-40">
+                  {busy ? `Версия ${update.latest} готова, дождитесь завершения игры` : `Перезапустить и обновить до ${update.latest}`}
                 </button>}
           </div>
         )}
-        <div className="no-drag flex h-full">
-          <button onClick={api.minimize} aria-label="Свернуть" className="w-12 hover:bg-white/10">—</button>
-          <button onClick={api.close} aria-label="Закрыть" className="w-12 hover:bg-red">✕</button>
+        <div className="no-drag flex h-full items-center">
+          <div className="account-picker relative mr-2">
+            <button
+              type="button"
+              className="account-trigger"
+              onClick={() => setAccountMenuOpen((open) => !open)}
+              aria-haspopup="menu"
+              aria-expanded={accountMenuOpen}
+            >
+              <span className="account-avatar">
+                {activeNick ? <img src={`https://mc-heads.net/avatar/${encodeURIComponent(activeNick)}/32`} alt="" onError={(e) => { e.currentTarget.style.display = 'none' }} /> : null}
+                <b>{activeNick.slice(0, 1).toUpperCase()}</b>
+              </span>
+              <span className="account-name">{activeNick}</span>
+              <span className={`account-chevron ${accountMenuOpen ? 'open' : ''}`}>⌄</span>
+            </button>
+            {accountMenuOpen && (
+              <div className="account-menu" role="menu">
+                <p className="account-menu-title">Аккаунты</p>
+                {accounts.map((account) => (
+                  <div key={account.id} className={`account-row ${account.id === activeAccountId ? 'active' : ''}`}>
+                    <button type="button" className="account-select" onClick={() => switchAccount(account)} role="menuitem">
+                      <span className="account-avatar small">
+                        <img src={`https://mc-heads.net/avatar/${encodeURIComponent(account.nick)}/32`} alt="" onError={(e) => { e.currentTarget.style.display = 'none' }} />
+                        <b>{account.nick.slice(0, 1).toUpperCase()}</b>
+                      </span>
+                      <span>{account.nick}</span>
+                      {account.id === activeAccountId && <span className="account-check">✓</span>}
+                    </button>
+                    <button type="button" className="account-delete" onClick={() => deleteAccount(account.id)} aria-label={`Удалить ${account.nick}`} title="Удалить аккаунт">×</button>
+                  </div>
+                ))}
+                <button type="button" className="add-account" onClick={() => { setAccountMenuOpen(false); setAccountModalOpen(true) }}>
+                  <span>＋</span> Добавить аккаунт
+                </button>
+              </div>
+            )}
+          </div>
+          <button onClick={api.minimize} aria-label="Свернуть" className="w-12 h-full hover:bg-white/10">—</button>
+          <button onClick={api.close} aria-label="Закрыть" className="w-12 h-full hover:bg-red">✕</button>
         </div>
       </header>
 
@@ -105,13 +292,13 @@ export default function App() {
               <div className="glass p-5 grid grid-cols-[1fr_1fr_auto] gap-6 items-end">
                 <label className="flex flex-col gap-2 text-sm text-zinc-400">
                   {versions.offline ? 'Версия (нет связи с Mojang)' : 'Версия игры'}
-                  <select value={version} onChange={(e) => setVersion(e.target.value)} disabled={running}>
+                  <select value={version} onChange={(e) => setVersion(e.target.value)} disabled={busy}>
                     {versions.list.map((v) => <option key={v}>{v}</option>)}
                   </select>
                 </label>
                 {ramSlider}
-                <button className="play font-display font-bold text-2xl px-14 py-4 rounded-xl" disabled={running || !version || !nickOk} onClick={() => setProgress(0)}>
-                  {running ? 'ЗАГРУЗКА' : 'ИГРАТЬ'}
+                <button className="play font-display font-bold text-2xl px-14 py-4 rounded-xl" disabled={busy || !version || !nickOk} onClick={launchGame}>
+                  {launchState === 'launching' ? 'ЗАГРУЗКА' : launchState === 'playing' ? 'ИГРАЕТ' : 'ИГРАТЬ'}
                 </button>
               </div>
               <div>
@@ -119,8 +306,54 @@ export default function App() {
                   <div className="h-full bg-neon shadow-[0_0_12px_#FF1E27] transition-all" style={{ width: `${progress ?? 0}%` }} />
                 </div>
                 <p className="text-sm text-zinc-500 mt-2">
-                  {!nickOk ? 'Исправьте ник в профиле' : progress === null ? 'Готов к запуску' : running ? `Демо-загрузка: ${progress}%` : 'Демо завершено. Ядро запуска ещё не подключено.'}
+                  {!nickOk ? 'Исправьте ник в профиле' : launchStatus || 'Готов к запуску'}
                 </p>
+              </div>
+              <div className="home-bottom-grid">
+                <section className="glass news-card">
+                  <div className="news-accent" />
+                  <div>
+                    <p className="section-eyebrow">Новости лаунчера</p>
+                    <h2 className="section-title">Что нового</h2>
+                    <p className="text-sm text-zinc-400 mt-2">Обновлены версии Minecraft и улучшена работа модов.</p>
+                  </div>
+                  <span className="news-date">Сегодня</span>
+                </section>
+
+                <section className="glass friends-card">
+                  <div className="friends-header">
+                    <div className="flex items-center gap-2">
+                      <span className="friends-icon">
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M16 21v-2a4 4 0 00-4-4H6a4 4 0 00-4 4v2M9 11a4 4 0 100-8 4 4 0 000 8zM22 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75" />
+                        </svg>
+                      </span>
+                      <h2 className="section-title compact">Друзья</h2>
+                    </div>
+                    <div className="friends-header-actions">
+                      <span className="online-count"><i />{onlineFriends} онлайн</span>
+                      <button type="button" className="friend-add" onClick={() => setFriendModalOpen(true)} aria-label="Добавить друга" title="Добавить друга">＋</button>
+                    </div>
+                  </div>
+                  <div className="friends-list">
+                    {friends.map((friend) => {
+                      const statusText = friend.status === 'playing' ? 'Играет' : friend.status === 'online' ? 'В сети' : 'Не в сети'
+                      return (
+                        <div key={friend.id} className="friend-row">
+                          <span className={`friend-avatar ${friend.status}`}>
+                            {friend.status === 'offline' ? <b>{friend.nick.slice(0, 1).toUpperCase()}</b> : <img src={`https://mc-heads.net/avatar/${encodeURIComponent(friend.nick)}/40`} alt="" onError={(e) => { e.currentTarget.style.display = 'none' }} />}
+                            <b className="friend-fallback">{friend.nick.slice(0, 1).toUpperCase()}</b>
+                            <i className={`status-dot ${friend.status}`} />
+                          </span>
+                          <span className="friend-name" title={friend.nick}>{friend.nick}</span>
+                          <span className={`friend-status ${friend.status}`}>{statusText}</span>
+                          <button type="button" className="friend-remove" onClick={() => removeFriend(friend.id)} aria-label={`Удалить ${friend.nick}`} title="Удалить друга">×</button>
+                        </div>
+                      )
+                    })}
+                    {!friends.length && <p className="friends-empty">Список друзей пуст</p>}
+                  </div>
+                </section>
               </div>
             </div>
           )}
@@ -144,7 +377,7 @@ export default function App() {
               <h2 className="font-display text-3xl font-bold">Профиль</h2>
               <label className="glass p-5 flex flex-col gap-2 text-sm text-zinc-400">
                 Ник для офлайн-режима
-                <input type="text" value={nick} maxLength={16} onChange={(e) => setNick(e.target.value)} />
+                <input type="text" value={nick} maxLength={16} onChange={(e) => updateActiveNick(e.target.value)} />
                 {!nickOk && <span className="text-neon">От 3 до 16 символов: латиница, цифры и _</span>}
               </label>
               <button disabled className="w-full glass p-4 text-zinc-500">Вход через Microsoft появится позже</button>
@@ -152,6 +385,64 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {accountModalOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setAccountModalOpen(false)
+        }}>
+          <form className="modal-card" onSubmit={addAccount}>
+            <div className="modal-title-row">
+              <div>
+                <p className="section-eyebrow">Офлайн-аккаунт</p>
+                <h2 className="section-title">Добавить аккаунт</h2>
+              </div>
+              <button type="button" className="modal-close" onClick={() => setAccountModalOpen(false)} aria-label="Закрыть">×</button>
+            </div>
+            <label className="modal-label">
+              Никнейм
+              <input type="text" value={accountName} maxLength={16} onChange={(event) => setAccountName(event.target.value)} placeholder="Например: Steve" autoFocus />
+            </label>
+            {!/^[A-Za-z0-9_]{3,16}$/.test(accountName) && accountName && (
+              <p className="modal-error">От 3 до 16 символов: латиница, цифры и _</p>
+            )}
+            {accounts.some((account) => account.nick.toLowerCase() === accountName.trim().toLowerCase()) && accountName && (
+              <p className="modal-error">Такой аккаунт уже добавлен</p>
+            )}
+            <button type="submit" className="modal-submit" disabled={!/^[A-Za-z0-9_]{3,16}$/.test(accountName.trim()) || accounts.some((account) => account.nick.toLowerCase() === accountName.trim().toLowerCase())}>
+              Добавить
+            </button>
+          </form>
+        </div>
+      )}
+
+      {friendModalOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setFriendModalOpen(false)
+        }}>
+          <form className="modal-card" onSubmit={addFriend}>
+            <div className="modal-title-row">
+              <div>
+                <p className="section-eyebrow">Список друзей</p>
+                <h2 className="section-title">Добавить друга</h2>
+              </div>
+              <button type="button" className="modal-close" onClick={() => setFriendModalOpen(false)} aria-label="Закрыть">×</button>
+            </div>
+            <label className="modal-label">
+              Никнейм
+              <input type="text" value={friendName} maxLength={16} onChange={(event) => setFriendName(event.target.value)} placeholder="Имя друга" autoFocus />
+            </label>
+            <label className="modal-label">
+              Статус
+              <select value={friendStatus} onChange={(event) => setFriendStatus(event.target.value)}>
+                <option value="offline">Не в сети</option>
+                <option value="online">В сети</option>
+                <option value="playing">Играет</option>
+              </select>
+            </label>
+            <button type="submit" className="modal-submit" disabled={!friendName.trim()}>Добавить</button>
+          </form>
+        </div>
+      )}
     </div>
   )
 }

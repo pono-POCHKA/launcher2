@@ -1,17 +1,24 @@
-const { app, BrowserWindow, ipcMain, shell } = require('electron')
+const { app, BrowserWindow, ipcMain, shell, dialog, safeStorage } = require('electron')
 const path = require('node:path')
 const os = require('node:os')
+const crypto = require('node:crypto')
 const fsp = require('node:fs/promises')
 const { jvmArgs } = require('./jvm.cjs')
 const { ModrinthClient } = require('./modrinth.cjs')
 const { Content } = require('./content.cjs')
 const { Updater } = require('./updater.cjs')
 const { MinecraftLauncher } = require('./minecraft.cjs')
+const { LauncherConfigStore } = require('./launcher-config.cjs')
+const { inspectPack, packLoader, installMrpack } = require('./mrpack.cjs')
+const { MicrosoftAuth, LOGIN_URL } = require('./microsoft-auth.cjs')
 
 const FALLBACK = ['26.4', '26.3', '1.21.1', '1.20.1']
 const LOADERS = ['vanilla', 'fabric', 'quilt', 'neoforge', 'forge']
 const PRESETS = { // slug'и проектов на Modrinth
-  performance: ['sodium', 'lithium', 'ferrite-core'],
+  performance: [
+    'sodium', 'sodium-extra', 'lithium', 'ferrite-core',
+    'immediatelyfast', 'entityculling', 'iris', 'modernfix'
+  ],
   shaders: ['sodium', 'lithium', 'ferrite-core', 'iris']
 }
 const splashHtml = `<body style="margin:0;height:100vh;display:grid;place-items:center;background:#0A0A0C;color:#FF1E27;font:700 28px Bahnschrift,sans-serif">RED LAUNCHER</body>`
@@ -19,24 +26,36 @@ const splashHtml = `<body style="margin:0;height:100vh;display:grid;place-items:
 // Каждая связка «версия + загрузчик» получает свою папку игры
 const paths = {
   instances: path.join(app.getPath('userData'), 'instances'),
-  instanceDir({ version, loader }) {
+  instanceDir({ version, loader, profileId, gameDirectory }) {
     if (!/^[\w.+-]{1,64}$/.test(String(version)) || !LOADERS.includes(loader)) throw new Error('Некорректная версия или загрузчик')
+    if (gameDirectory) {
+      if (!path.isAbsolute(gameDirectory)) throw new Error('Папка игры должна быть абсолютным путём')
+      return path.resolve(gameDirectory)
+    }
+    if (profileId && profileId !== 'default') {
+      if (!/^[a-z0-9-]{1,48}$/.test(profileId)) throw new Error('Некорректный ID профиля')
+      return path.join(this.instances, 'profiles', profileId)
+    }
     return path.join(this.instances, `${version}-${loader}`)
   }
 }
+const configStore = new LauncherConfigStore(path.join(app.getPath('userData'), 'launcher-config.json'))
+const microsoftAuth = new MicrosoftAuth({ userDataPath: app.getPath('userData'), safeStorage })
 const modrinth = new ModrinthClient()
 const content = {
   mods: new Content({ paths, modrinth, kind: 'mods' }),
-  resourcepacks: new Content({ paths, modrinth, kind: 'resourcepacks' })
+  resourcepacks: new Content({ paths, modrinth, kind: 'resourcepacks' }),
+  shaders: new Content({ paths, modrinth, kind: 'shaders' })
 }
 const minecraft = new MinecraftLauncher({
   userDataPath: app.getPath('userData'),
-  getGameDirectory: (version, loader) => paths.instanceDir({ version, loader })
+  getGameDirectory: (profile) => paths.instanceDir(profile)
 })
 let win, updater
 const send = (ch, p) => { if (win && !win.isDestroyed()) win.webContents.send(ch, p) }
 minecraft.on('progress', (p) => send('mc:progress', p))
 minecraft.on('state', (s) => send('mc:game-state', s))
+microsoftAuth.on('state', (s) => send('auth:state', s))
 
 function createWindow() {
   const splash = new BrowserWindow({ width: 360, height: 220, frame: false, resizable: false })
@@ -57,9 +76,63 @@ const handle = (ch, fn) => ipcMain.handle(ch, (e, ...a) => {
   if (e.sender !== win?.webContents) throw new Error('Запрос из недоверенного источника')
   return fn(...a)
 })
+async function resolveInstance(input = {}) {
+  const version = String(input.version || '')
+  const loader = String(input.loader || '')
+  const profileId = input.profileId ? String(input.profileId) : ''
+  if (!profileId) return { version, loader }
+  const config = await configStore.read()
+  const profile = config.profiles.find((item) => item.id === profileId)
+  if (!profile) throw new Error('Профиль не найден')
+  if (version !== profile.version || loader !== profile.loader) throw new Error('Версия или загрузчик не совпадают с профилем')
+  return { version, loader, profileId, gameDirectory: profile.gameDirectory }
+}
+async function syncProfileSettings(config, profileId = config.activeProfileId) {
+  const profile = config.profiles.find((item) => item.id === profileId)
+  if (!profile) throw new Error('Профиль для синхронизации настроек не найден')
+  const directory = path.join(paths.instanceDir(profile), 'config', 'redlauncher')
+  await fsp.mkdir(directory, { recursive: true })
+  const destination = path.join(directory, 'launcher-profile.json')
+  const temporary = `${destination}.${process.pid}.${crypto.randomBytes(5).toString('hex')}.tmp`
+  const document = {
+    schemaVersion: 1,
+    profileId: profile.id,
+    version: profile.version,
+    loader: profile.loader,
+    preset: config.presets[profile.id] || 'Custom Preset',
+    serverConfigs: config.serverConfigs
+  }
+  try {
+    await fsp.writeFile(temporary, JSON.stringify(document, null, 2), { encoding: 'utf8', flag: 'wx' })
+    await fsp.rename(temporary, destination)
+  } catch (error) {
+    await fsp.rm(temporary, { force: true }).catch(() => {})
+    throw error
+  }
+}
+async function saveLauncherConfig(config) {
+  const saved = await configStore.save(config)
+  await syncProfileSettings(saved)
+  return saved
+}
 ipcMain.on('win:minimize', (e) => BrowserWindow.fromWebContents(e.sender).minimize())
 ipcMain.on('win:close', (e) => BrowserWindow.fromWebContents(e.sender).close())
 handle('sys:ram', () => Math.floor(os.totalmem() / 1024 ** 3 + 0.5))
+handle('sys:hardware', async () => {
+  const cpuList = os.cpus()
+  const gpuInfo = await app.getGPUInfo('basic')
+  const gpus = [...new Set((gpuInfo.gpuDevice || []).map((device) => {
+    const name = [device.vendorString, device.deviceString].filter(Boolean).join(' ')
+    return name || `${device.vendorId || 'GPU'}:${device.deviceId || 'unknown'}`
+  }))]
+  return {
+    cpuModel: cpuList[0]?.model || 'Unavailable',
+    logicalCores: os.availableParallelism ? os.availableParallelism() : cpuList.length,
+    totalMemoryBytes: os.totalmem(),
+    availableMemoryBytes: os.freemem(),
+    gpus
+  }
+})
 handle('mc:jvm', (ram, version) => jvmArgs(Number(ram), String(version)))
 handle('mc:versions', async () => {
   try {
@@ -72,12 +145,48 @@ handle('mc:versions', async () => {
   }
 })
 
-handle('mc:launch', (options = {}) => minecraft.launch({
-  version: String(options.version || ''),
-  nick: String(options.nick || ''),
-  ram: Number(options.ram),
-  loader: String(options.loader || 'fabric')
-}))
+handle('mc:launch', async (options = {}) => {
+  const config = await configStore.read()
+  const requestedProfileId = String(options.profileId || config.activeProfileId)
+  const profile = config.profiles.find((item) => item.id === requestedProfileId)
+  if (!profile) throw new Error('Профиль запуска не найден')
+  if (String(options.version || '') !== profile.version || String(options.loader || '') !== profile.loader) {
+    throw new Error('Сначала сохраните выбранную версию и загрузчик в профиле')
+  }
+  const launchOptions = {
+    version: profile.version,
+    nick: String(options.nick || ''),
+    ram: Number(options.ram || profile.ram),
+    loader: profile.loader,
+    profileId: profile.id,
+    loaderVersion: profile.loaderVersion,
+    javaPath: profile.javaPath,
+    jvmArgs: profile.jvmArgs,
+    gameDirectory: profile.gameDirectory
+  }
+  if (options.accountId) {
+    const result = await microsoftAuth.launchAuthorization(String(options.accountId))
+    launchOptions.nick = result.account.name
+    launchOptions.authorization = result.authorization
+    send('auth:state', { state: 'account-refreshed', account: result.account })
+  }
+  await syncProfileSettings(config, profile.id)
+  const result = await minecraft.launch(launchOptions)
+  if (!profile.loaderVersion && result.loaderVersion) {
+    profile.loaderVersion = result.loaderVersion
+    await saveLauncherConfig(config)
+  }
+  return result
+})
+handle('auth:microsoft:start', async (clientId) => {
+  const device = await microsoftAuth.begin(clientId)
+  void microsoftAuth.complete().catch((error) => send('auth:state', { state: 'error', message: error.message }))
+  return device
+})
+handle('auth:microsoft:cancel', () => microsoftAuth.cancel())
+handle('auth:microsoft:accounts', () => microsoftAuth.accounts())
+handle('auth:microsoft:remove', (accountId) => microsoftAuth.removeAccount(accountId))
+handle('auth:microsoft:open-login', () => shell.openExternal(LOGIN_URL))
 
 handle('mc:stop', () => {
   minecraft.stop()
@@ -86,30 +195,139 @@ handle('mc:stop', () => {
 
 // Моды и ресурспаки
 const OPS = ['list', 'install', 'toggle', 'remove', 'checkUpdates', 'update']
-handle('content', (kind, op, inst, ...args) => {
+handle('content', async (kind, op, inst, ...args) => {
   if (!content[kind] || !OPS.includes(op)) throw new Error('Неизвестная операция')
-  return content[kind][op](inst, ...args)
+  return content[kind][op](await resolveInstance(inst), ...args)
 })
 handle('modrinth:search', (q = {}) => modrinth.search({
   query: String(q.query || ''), gameVersion: q.gameVersion, loader: q.loader,
-  projectType: q.projectType === 'resourcepack' ? 'resourcepack' : 'mod', offset: Number(q.offset) || 0
+  projectType: ['resourcepack', 'shader'].includes(q.projectType) ? q.projectType : 'mod',
+  offset: Number(q.offset) || 0
 }))
 handle('content:preset', async (inst, id) => {
   if (!PRESETS[id]) throw new Error('Неизвестная сборка')
-  if (inst.loader !== 'fabric') throw new Error('Готовые сборки рассчитаны на Fabric')
-  const out = []
-  for (const slug of PRESETS[id]) { // зависимости (Fabric API и др.) подтянутся сами
-    try { await content.mods.install(inst, slug); out.push({ slug }) } catch (e) { out.push({ slug, error: e.message }) }
-  }
-  return out
+  return content.mods.installPack(await resolveInstance(inst), PRESETS[id])
 })
 handle('content:open', async (inst, kind) => {
   if (!content[kind]) throw new Error('Неизвестный раздел')
+  inst = await resolveInstance(inst)
   const dir = content[kind]._dir(inst)
   await fsp.mkdir(dir, { recursive: true })
   const err = await shell.openPath(dir)
   if (err) throw new Error(err)
   return dir
+})
+
+handle('content:import-local', async (inst) => {
+  const selected = await dialog.showOpenDialog(win, {
+    title: 'Импортировать локальный мод',
+    properties: ['openFile'],
+    filters: [{ name: 'Minecraft mod JAR', extensions: ['jar'] }]
+  })
+  if (selected.canceled || !selected.filePaths[0]) return { canceled: true }
+  return content.mods.importLocal(await resolveInstance(inst), selected.filePaths[0])
+})
+
+handle('modpack:import', async () => {
+  const selected = await dialog.showOpenDialog(win, {
+    title: 'Импортировать Modrinth Modpack',
+    properties: ['openFile'],
+    filters: [{ name: 'Modrinth Modpack', extensions: ['mrpack'] }]
+  })
+  if (selected.canceled || !selected.filePaths[0]) return { canceled: true }
+  const filePath = selected.filePaths[0]
+  const manifest = await inspectPack(filePath)
+  const loaderInfo = packLoader(manifest)
+  const config = await configStore.read()
+  if (config.profiles.length >= 100) throw new Error('Достигнут лимит в 100 профилей')
+  const profile = {
+    id: `pack-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    name: String(manifest.name || 'Modrinth Modpack').slice(0, 48),
+    version: manifest.dependencies.minecraft,
+    loader: loaderInfo.loader,
+    loaderVersion: loaderInfo.loaderVersion,
+    ram: config.profiles.find((item) => item.id === config.activeProfileId)?.ram || 4,
+    javaPath: '',
+    jvmArgs: '',
+    gameDirectory: ''
+  }
+  const gameDirectory = paths.instanceDir(profile)
+  send('modpack:progress', { phase: 'preparing', message: `Подготовка профиля ${profile.name}` })
+  try {
+    const result = await installMrpack(filePath, profile, gameDirectory, (progress) => send('modpack:progress', progress))
+    config.profiles.push(profile)
+    config.activeProfileId = profile.id
+    await configStore.save(config)
+    await syncProfileSettings(config, profile.id)
+    return { profile, result, config }
+  } catch (error) {
+    await fsp.rm(gameDirectory, { recursive: true, force: true }).catch(() => {})
+    throw error
+  }
+})
+
+handle('launcher:config:get', () => configStore.read())
+handle('launcher:config:save', (config) => saveLauncherConfig(config))
+handle('launcher:config:import', async () => {
+  const selected = await dialog.showOpenDialog(win, {
+    title: 'Импортировать конфигурацию RED LAUNCHER',
+    properties: ['openFile'],
+    filters: [{ name: 'JSON configuration', extensions: ['json'] }]
+  })
+  if (selected.canceled || !selected.filePaths[0]) return { canceled: true }
+  const config = await configStore.importFile(selected.filePaths[0])
+  await syncProfileSettings(config)
+  return { canceled: false, config }
+})
+handle('launcher:config:export', async () => {
+  const selected = await dialog.showSaveDialog(win, {
+    title: 'Экспортировать конфигурацию RED LAUNCHER',
+    defaultPath: 'red-launcher-config.json',
+    filters: [{ name: 'JSON configuration', extensions: ['json'] }]
+  })
+  if (selected.canceled || !selected.filePath) return { canceled: true }
+  return { canceled: false, path: await configStore.exportFile(selected.filePath) }
+})
+handle('launcher:choose-directory', async () => {
+  const selected = await dialog.showOpenDialog(win, {
+    title: 'Выбрать папку Minecraft',
+    properties: ['openDirectory', 'createDirectory']
+  })
+  return selected.canceled ? '' : selected.filePaths[0]
+})
+handle('launcher:choose-java', async () => {
+  const selected = await dialog.showOpenDialog(win, {
+    title: 'Выбрать Java Runtime',
+    properties: ['openFile'],
+    filters: [{ name: 'Java executable', extensions: [process.platform === 'win32' ? 'exe' : '*'] }]
+  })
+  return selected.canceled ? '' : selected.filePaths[0]
+})
+handle('launcher:import-existing', async () => {
+  const selected = await dialog.showOpenDialog(win, {
+    title: 'Импортировать существующую папку Minecraft',
+    properties: ['openDirectory']
+  })
+  if (selected.canceled || !selected.filePaths[0]) return ''
+  const directory = selected.filePaths[0]
+  const versionsDirectory = path.join(directory, 'versions')
+  const stat = await fsp.stat(versionsDirectory).catch(() => null)
+  if (!stat?.isDirectory()) throw new Error('В выбранной папке не найдена папка versions')
+  return directory
+})
+handle('mc:verify', async (inst) => {
+  const resolved = await resolveInstance(inst)
+  const result = await minecraft.verify(resolved.version)
+  return result
+})
+handle('launcher:open-diagnostics', async (inst, kind) => {
+  if (!['logs', 'crash-reports'].includes(kind)) throw new Error('Неизвестная папка диагностики')
+  const gameDirectory = paths.instanceDir(await resolveInstance(inst))
+  const directory = path.join(gameDirectory, kind)
+  await fsp.mkdir(directory, { recursive: true })
+  const error = await shell.openPath(directory)
+  if (error) throw new Error(error)
+  return directory
 })
 
 // Автообновление

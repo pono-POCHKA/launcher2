@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.redlauncher.fabric.mixin",
+  "refmap": "client-redlauncher.refmap.json",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "MouseInputMixin",
+    "AttackInputMixin",
+    "CosmeticsSkinMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

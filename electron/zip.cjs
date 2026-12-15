@@ -1,32 +1,55 @@
 'use strict'
-// Минимальный читатель ZIP: нужен, чтобы убедиться, что в архиве есть pack.mcmeta
-const fsp = require('node:fs/promises')
-const zlib = require('node:zlib')
-const EOCD = 0x06054b50, CENTRAL = 0x02014b50, LOCAL = 0x04034b50
 
-async function readZipEntry(file, wanted) {
-  const buf = await fsp.readFile(file)
-  if (buf.length < 4 || buf.readUInt32LE(0) !== LOCAL) throw new Error('Это не ZIP-архив')
-  let eocd = -1
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
-    if (buf.readUInt32LE(i) === EOCD) { eocd = i; break }
-  }
-  if (eocd < 0) throw new Error('Повреждён ZIP-архив')
-  let off = buf.readUInt32LE(eocd + 16)
-  for (let i = 0, n = buf.readUInt16LE(eocd + 10); i < n; i++) {
-    if (off + 46 > buf.length || buf.readUInt32LE(off) !== CENTRAL) break
-    const method = buf.readUInt16LE(off + 10), size = buf.readUInt32LE(off + 20)
-    const nl = buf.readUInt16LE(off + 28), el = buf.readUInt16LE(off + 30), cl = buf.readUInt16LE(off + 32)
-    const lo = buf.readUInt32LE(off + 42)
-    if (buf.toString('utf8', off + 46, off + 46 + nl) === wanted) {
-      const start = lo + 30 + buf.readUInt16LE(lo + 26) + buf.readUInt16LE(lo + 28)
-      const data = buf.subarray(start, start + size)
-      if (method === 0) return data.toString('utf8')
-      if (method === 8) return zlib.inflateRawSync(data).toString('utf8')
-      throw new Error(`Неподдерживаемое сжатие ZIP (${method})`)
-    }
-    off += 46 + nl + el + cl
-  }
-  return null
+const yauzl = require('yauzl')
+
+const MAX_ENTRY_BYTES = 2 * 1024 * 1024
+
+function readZipEntry(file, wanted) {
+  return new Promise((resolve, reject) => {
+    yauzl.open(file, { lazyEntries: true, autoClose: true, validateEntrySizes: true, strictFileNames: true }, (openError, zip) => {
+      if (openError) return reject(openError)
+      let settled = false
+      const finish = (error, value) => {
+        if (settled) return
+        settled = true
+        if (error) {
+          zip.close()
+          reject(error)
+        } else {
+          zip.close()
+          resolve(value)
+        }
+      }
+      zip.on('error', (error) => finish(error))
+      zip.on('end', () => finish(null, null))
+      zip.on('entry', (entry) => {
+        if (entry.fileName !== wanted) {
+          zip.readEntry()
+          return
+        }
+        if (entry.uncompressedSize > MAX_ENTRY_BYTES) {
+          finish(new Error('ZIP entry is too large to inspect'))
+          return
+        }
+        zip.openReadStream(entry, (streamError, stream) => {
+          if (streamError) return finish(streamError)
+          const chunks = []
+          let size = 0
+          stream.on('data', (chunk) => {
+            size += chunk.length
+            if (size > MAX_ENTRY_BYTES) {
+              stream.destroy(new Error('ZIP entry is too large to inspect'))
+              return
+            }
+            chunks.push(chunk)
+          })
+          stream.once('error', (error) => finish(error))
+          stream.once('end', () => finish(null, Buffer.concat(chunks, size).toString('utf8')))
+        })
+      })
+      zip.readEntry()
+    })
+  })
 }
+
 module.exports = { readZipEntry }

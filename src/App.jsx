@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import Mods from './Mods.jsx'
+import Profiles from './Profiles.jsx'
 import Updates from './Updates.jsx'
 import { createPresenceService } from './presenceService.js'
 import brandMark from './assets/brand-mark.svg'
@@ -13,6 +14,8 @@ const api = window.launcher
 const TABS = [
   ['play', 'Играть', 'M7 4v16l13-8z'],
   ['mods', 'Моды', 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9'],
+  ['profiles', 'Профили', 'M4 5h16v14H4zM8 9h8M8 13h5'],
+  ['performance', 'FPS', 'M4 19V5m0 14h16M8 15l3-4 3 2 5-7'],
   ['settings', 'Настройки', 'M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4'],
   ['profile', 'Профиль', 'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21c0-4 4-6 8-6s8 2 8 6']
 ]
@@ -23,6 +26,29 @@ function useStored(key, initial) {
   })
   useEffect(() => { localStorage.setItem(key, JSON.stringify(value)) }, [key, value])
   return [value, setValue]
+}
+
+const startMicrosoftLogin = async () => {
+  setAuthBusy(true)
+  setAuthStatus('')
+  try {
+    const flow = await api.microsoftLogin(microsoftClientId)
+    setDeviceLogin(flow)
+    setAuthStatus('Подтвердите вход в Microsoft в открывшемся окне')
+  } catch (error) {
+    setAuthStatus(String(error?.message || error))
+  } finally {
+    setAuthBusy(false)
+  }
+}
+const cancelMicrosoftLogin = async () => {
+  try {
+    await api.cancelMicrosoftLogin()
+    setDeviceLogin(null)
+    setAuthStatus('Вход отменён')
+  } catch (error) {
+    setAuthStatus(String(error?.message || error))
+  }
 }
 
 const Icon = ({ d }) => (
@@ -50,6 +76,10 @@ export default function App() {
   const [nick, setNick] = useStored('nick', 'Player')
   const [accounts, setAccounts] = useStored('launcher.accounts', [{ id: 'default-player', nick: 'Player' }])
   const [activeAccountId, setActiveAccountId] = useStored('launcher.activeAccount', 'default-player')
+  const [microsoftClientId, setMicrosoftClientId] = useStored('launcher.microsoftClientId', '')
+  const [authStatus, setAuthStatus] = useState('')
+  const [deviceLogin, setDeviceLogin] = useState(null)
+  const [authBusy, setAuthBusy] = useState(false)
   const [friends, setFriends] = useStored('launcher.friends', [
     { id: 'friend-steve', nick: 'Steve', status: 'playing' },
     { id: 'friend-alex', nick: 'Alex', status: 'online' },
@@ -62,18 +92,205 @@ export default function App() {
   const [friendName, setFriendName] = useState('')
   const [friendStatus, setFriendStatus] = useState('offline')
   const [loader, setLoader] = useStored('loader', 'fabric')
+  const [launcherConfig, setLauncherConfig] = useState(null)
+  const [configError, setConfigError] = useState('')
+  const [javaPath, setJavaPath] = useStored('launcher.javaPath', '')
+  const [customJvmArgs, setCustomJvmArgs] = useStored('launcher.jvmArgs', '')
+  const [gameDirectory, setGameDirectory] = useStored('launcher.gameDirectory', '')
+  const [verifyStatus, setVerifyStatus] = useState('')
   const [progress, setProgress] = useState(null)
   const [launchStatus, setLaunchStatus] = useState('')
   const [launchState, setLaunchState] = useState('idle')
   const [args, setArgs] = useState([])
+  const [hardwareInfo, setHardwareInfo] = useState(null)
+  const [hardwareError, setHardwareError] = useState('')
+  const [hardwareLoading, setHardwareLoading] = useState(false)
   const [update, setUpdate] = useState(null)
+  const configWritesRef = useRef(Promise.resolve())
+  const configWriteRevisionRef = useRef(0)
+  const appliedVersionConfigRef = useRef('')
   const nickOk = /^[A-Za-z0-9_]{3,16}$/.test(nick)
   const activeAccount = accounts.find((account) => account.id === activeAccountId) || accounts[0]
   const activeNick = activeAccount?.nick || nick
+  const activeProfile = launcherConfig?.profiles?.find((profile) => profile.id === launcherConfig.activeProfileId)
   const onlineFriends = friends.filter((friend) => friend.status !== 'offline').length
   const presenceRef = useRef(null)
   const gameRunningRef = useRef(false)
   const busy = launchState !== 'idle'
+
+  const persistConfig = async (next) => {
+    setLauncherConfig(next)
+    setConfigError('')
+    const revision = ++configWriteRevisionRef.current
+    try {
+      const write = configWritesRef.current.catch(() => {}).then(() => api.saveLauncherConfig(next))
+      configWritesRef.current = write
+      const saved = await write
+      if (revision === configWriteRevisionRef.current) setLauncherConfig(saved)
+      return saved
+    } catch (error) {
+      if (revision === configWriteRevisionRef.current) setConfigError(String(error?.message || error))
+      throw error
+    }
+  }
+  const updateActiveProfile = (patch) => {
+    if (!launcherConfig || !activeProfile) return
+    const next = {
+      ...launcherConfig,
+      profiles: launcherConfig.profiles.map((profile) =>
+        profile.id === activeProfile.id ? { ...profile, ...patch } : profile
+      )
+    }
+    setLauncherConfig(next)
+    setConfigError('')
+    const revision = ++configWriteRevisionRef.current
+    const write = configWritesRef.current.catch(() => {}).then(() => api.saveLauncherConfig(next))
+    configWritesRef.current = write
+    write.catch((error) => {
+      if (revision === configWriteRevisionRef.current) setConfigError(String(error?.message || error))
+    })
+  }
+  const changeVersion = (value) => {
+    setVersion(value)
+    updateActiveProfile({ version: value, loaderVersion: '' })
+  }
+  const changeLoader = (value) => {
+    setLoader(value)
+    updateActiveProfile({ loader: value, loaderVersion: '' })
+  }
+  const changeRam = (value) => {
+    setRam(value)
+    updateActiveProfile({ ram: value })
+  }
+  const changeJavaPath = (value) => {
+    setJavaPath(value)
+    updateActiveProfile({ javaPath: value })
+  }
+  const changeJvmArgs = (value) => {
+    setCustomJvmArgs(value)
+    updateActiveProfile({ jvmArgs: value })
+  }
+  const changeGameDirectory = (value) => {
+    setGameDirectory(value)
+    updateActiveProfile({ gameDirectory: value })
+  }
+  const chooseJava = async () => {
+    try {
+      const selected = await api.chooseJavaPath()
+      if (selected) changeJavaPath(selected)
+    } catch (error) {
+      setConfigError(String(error?.message || error))
+    }
+  }
+  const chooseGameDirectory = async () => {
+    try {
+      const selected = await api.chooseGameDirectory()
+      if (selected) changeGameDirectory(selected)
+    } catch (error) {
+      setConfigError(String(error?.message || error))
+    }
+  }
+  const openDiagnostics = async (kind) => {
+    try {
+      await api.openDiagnostics({ version, loader, profileId: activeProfile?.id }, kind)
+    } catch (error) {
+      setConfigError(String(error?.message || error))
+    }
+  }
+  const verifyClientJar = async () => {
+    setVerifyStatus('Проверяем SHA-1 клиентского JAR…')
+    try {
+      const result = await api.verifyMinecraftFiles({ version, loader, profileId: activeProfile?.id })
+      setVerifyStatus(result.status)
+    } catch (error) {
+      setVerifyStatus(String(error?.message || error))
+    }
+  }
+  const importConfig = async (config) => {
+    await persistConfig(config)
+    const profile = config.profiles.find((item) => item.id === config.activeProfileId)
+    if (profile) applyProfile(profile)
+  }
+  const onProfileImported = (config, profile) => {
+    setLauncherConfig(config)
+    applyProfile(profile)
+  }
+  const applyProfile = (profile) => {
+    setVersion(profile.version)
+    setLoader(profile.loader)
+    setRam(profile.ram)
+    setJavaPath(profile.javaPath || '')
+    setCustomJvmArgs(profile.jvmArgs || '')
+    setGameDirectory(profile.gameDirectory || '')
+    setNick(activeAccount?.nick || nick)
+  }
+
+  useEffect(() => {
+    let active = true
+    api.getLauncherConfig().then((config) => {
+      if (!active) return
+      setLauncherConfig(config)
+      const profile = config.profiles.find((item) => item.id === config.activeProfileId)
+      if (profile) applyProfile(profile)
+    }).catch((error) => {
+      if (active) setConfigError(String(error?.message || error))
+    })
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    api.microsoftAccounts().then((remoteAccounts) => {
+      if (!active) return
+      setAccounts((current) => [
+        ...current.filter((account) => account.type !== 'microsoft'),
+        ...remoteAccounts.map((account) => ({
+          id: account.id,
+          microsoftId: account.id,
+          nick: account.name,
+          type: 'microsoft',
+          uuid: account.uuid,
+          skins: account.skins,
+          capes: account.capes
+        }))
+      ])
+    }).catch((error) => {
+      if (active) setAuthStatus(String(error?.message || error))
+    })
+    const removeAuthListener = api.onMicrosoftAuth((state) => {
+      if (state.state === 'error') {
+        setAuthStatus(state.message)
+        setDeviceLogin(null)
+        return
+      }
+      if (state.account) {
+        const account = {
+          id: state.account.id,
+          microsoftId: state.account.id,
+          nick: state.account.name,
+          type: 'microsoft',
+          uuid: state.account.uuid,
+          skins: state.account.skins,
+          capes: state.account.capes
+        }
+        setAccounts((current) => [
+          ...current.filter((item) => item.id !== account.id && item.type !== 'microsoft'),
+          ...current.filter((item) => item.id !== account.id && item.type === 'microsoft'),
+          account
+        ])
+        setActiveAccountId(account.id)
+        setNick(account.nick)
+        setDeviceLogin(null)
+        setAuthStatus(state.state === 'signed-in' ? 'Microsoft-аккаунт подключён' : 'Токен Minecraft обновлён')
+      } else if (state.state === 'waiting') {
+        setAuthStatus(state.message)
+      }
+    })
+    return () => {
+      active = false
+      removeAuthListener?.()
+    }
+  }, [])
 
   useEffect(() => {
     if (!accounts.length) {
@@ -144,26 +361,96 @@ export default function App() {
   useEffect(() => {
     api.versions().then((v) => {
       setVersions(v)
-      setVersion((cur) => (v.list.includes(cur) ? cur : v.list[0]))
+      setVersion((current) => v.list.includes(current) ? current : (current || v.list[0] || ''))
     })
     api.totalRam().then((total) => {
       const max = Math.max(2, total - 2) // оставляем память системе
       setMaxRam(max)
-      setRam((cur) => Math.min(cur, max))
+      if (ram > max) changeRam(max)
     })
   }, [])
+
+  useEffect(() => {
+    if (!activeProfile || !versions.list.length || versions.list.includes(version)) return
+    changeVersion(versions.list[0])
+  }, [activeProfile?.id, versions.list, version])
+
+  useEffect(() => {
+    if (!activeProfile || !launcherConfig || !version) return
+    const key = `${activeProfile.id}:${version}`
+    if (appliedVersionConfigRef.current === key) return
+    appliedVersionConfigRef.current = key
+    const saved = launcherConfig.versionConfigs?.[version]
+    if (!saved) return
+
+    const loaderValue = saved.loader || activeProfile.loader
+    const profilePatch = {
+      ram: saved.ram ?? activeProfile.ram,
+      javaPath: saved.javaPath ?? activeProfile.javaPath,
+      jvmArgs: saved.jvmArgs ?? activeProfile.jvmArgs,
+      loader: loaderValue,
+      loaderVersion: loaderValue === activeProfile.loader ? activeProfile.loaderVersion : ''
+    }
+    const next = {
+      ...launcherConfig,
+      profiles: launcherConfig.profiles.map((profile) =>
+        profile.id === activeProfile.id ? { ...profile, ...profilePatch } : profile
+      ),
+      presets: saved.preset
+        ? { ...launcherConfig.presets, [activeProfile.id]: saved.preset }
+        : launcherConfig.presets
+    }
+    setRam(profilePatch.ram)
+    setJavaPath(profilePatch.javaPath || '')
+    setCustomJvmArgs(profilePatch.jvmArgs || '')
+    setLoader(profilePatch.loader)
+    void persistConfig(next).catch(() => {})
+  }, [activeProfile?.id, version])
 
   useEffect(() => { api.updateInfo().then(setUpdate); api.onUpdate(setUpdate) }, [])
 
   useEffect(() => { if (version) api.jvmArgs(ram, version).then(setArgs) }, [ram, version])
 
+  useEffect(() => {
+    if (tab !== 'performance') return
+    let active = true
+    const loadHardwareInfo = async () => {
+      setHardwareLoading(true)
+      try {
+        const info = await api.hardwareInfo()
+        if (active) {
+          setHardwareInfo(info)
+          setHardwareError('')
+        }
+      } catch (error) {
+        if (active) setHardwareError(String(error?.message || error))
+      } finally {
+        if (active) setHardwareLoading(false)
+      }
+    }
+    loadHardwareInfo()
+    const timer = setInterval(loadHardwareInfo, 30000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [tab])
+
   const launchGame = async () => {
-    if (busy || !version || !nickOk) return
+    if (busy || !version || !nickOk || !activeProfile) return
     setLaunchState('launching')
     setProgress(0)
     setLaunchStatus('Подготовка Java Runtime')
     try {
-      await api.launchMinecraft({ version, nick: activeNick, ram, loader })
+      await configWritesRef.current
+      await api.launchMinecraft({
+        version,
+        nick: activeNick,
+        ram,
+        loader,
+        profileId: activeProfile.id,
+        accountId: activeAccount?.type === 'microsoft' ? activeAccount.id : ''
+      })
     } catch (error) {
       setLaunchState('idle')
       setProgress(null)
@@ -175,7 +462,7 @@ export default function App() {
   const ramSlider = (
     <label className="block">
       <span className="flex justify-between text-sm text-zinc-400 mb-2">Память для игры <b className="text-white">{ram} ГБ</b></span>
-      <input type="range" min="2" max={maxRam} value={ram} disabled={busy} onChange={(e) => setRam(+e.target.value)} />
+      <input type="range" min="2" max={maxRam} value={ram} disabled={busy} onChange={(e) => changeRam(+e.target.value)} />
     </label>
   )
 
@@ -209,6 +496,10 @@ export default function App() {
   }
 
   const deleteAccount = (accountId) => {
+    const removed = accounts.find((account) => account.id === accountId)
+    if (removed?.type === 'microsoft') {
+      api.removeMicrosoftAccount(accountId).catch((error) => setAuthStatus(String(error?.message || error)))
+    }
     const nextAccounts = accounts.filter((account) => account.id !== accountId)
     setAccounts(nextAccounts)
     if (accountId === activeAccountId) {
@@ -311,12 +602,12 @@ export default function App() {
               </div>
               <div>
                 <h1 className="font-display text-7xl font-bold">{version || '…'}</h1>
-                <p className="text-zinc-400 mt-1">Java Edition, игрок {nick}</p>
+                <p className="text-zinc-400 mt-1">Java Edition, игрок {activeNick}</p>
               </div>
               <div className="glass p-5 grid grid-cols-[1fr_1fr_auto] gap-6 items-end">
                 <label className="flex flex-col gap-2 text-sm text-zinc-400">
                   {versions.offline ? 'Версия (нет связи с Mojang)' : 'Версия игры'}
-                  <select value={version} onChange={(e) => setVersion(e.target.value)} disabled={busy}>
+                  <select value={version} onChange={(e) => changeVersion(e.target.value)} disabled={busy}>
                     {versions.list.map((v) => <option key={v}>{v}</option>)}
                   </select>
                 </label>
@@ -383,17 +674,109 @@ export default function App() {
             </div>
           )}
 
-          {tab === 'mods' && <Mods version={version} loader={loader} setLoader={setLoader} />}
+          {tab === 'mods' && (
+            <Mods
+              version={version}
+              loader={loader}
+              setLoader={changeLoader}
+              profileId={activeProfile?.id}
+              gameDirectory={gameDirectory}
+              onProfileImported={onProfileImported}
+            />
+          )}
+
+          {tab === 'profiles' && launcherConfig && (
+            <Profiles
+              config={launcherConfig}
+              version={version}
+              loader={loader}
+              ram={ram}
+              javaPath={javaPath}
+              jvmArgs={customJvmArgs}
+              onChange={persistConfig}
+              onApply={applyProfile}
+              onImportConfig={importConfig}
+            />
+          )}
+
+          {tab === 'performance' && (
+            <div className="max-w-3xl space-y-4">
+              <div>
+                <p className="section-eyebrow">Локальная диагностика</p>
+                <h2 className="font-display text-3xl font-bold">Производительность</h2>
+              </div>
+              {hardwareLoading && !hardwareInfo && <p className="text-sm text-zinc-400">Собираем сведения о системе…</p>}
+              {hardwareError && <p className="glass p-3 text-sm text-neon">{hardwareError}</p>}
+              {hardwareInfo && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <section className="glass p-4">
+                    <p className="section-eyebrow">Процессор</p>
+                    <p className="mt-2 font-semibold">{hardwareInfo.cpuModel}</p>
+                    <p className="mt-1 text-sm text-zinc-400">{hardwareInfo.logicalCores} логических ядер</p>
+                  </section>
+                  <section className="glass p-4">
+                    <p className="section-eyebrow">Оперативная память</p>
+                    <p className="mt-2 font-semibold">
+                      {Math.round(hardwareInfo.availableMemoryBytes / 1024 ** 3 * 10) / 10} ГБ доступно
+                    </p>
+                    <p className="mt-1 text-sm text-zinc-400">
+                      из {Math.round(hardwareInfo.totalMemoryBytes / 1024 ** 3 * 10) / 10} ГБ
+                    </p>
+                  </section>
+                  <section className="glass p-4 sm:col-span-2">
+                    <p className="section-eyebrow">Видеокарта</p>
+                    {hardwareInfo.gpus.length
+                      ? hardwareInfo.gpus.map((gpu) => <p key={gpu} className="mt-2 font-semibold">{gpu}</p>)
+                      : <p className="mt-2 text-sm text-zinc-400">Данные о видеокарте недоступны</p>}
+                  </section>
+                </div>
+              )}
+              <section className="glass p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="font-semibold">Пак модов производительности</p>
+                  <p className="mt-1 text-sm text-zinc-400">Совместимость проверяется до загрузки; если любой мод или зависимость не подходит, весь пак отменяется.</p>
+                </div>
+                <button className="px-3 py-2 rounded-lg bg-red/20 text-neon hover:bg-red/30" onClick={() => setTab('mods')}>
+                  Открыть моды
+                </button>
+              </section>
+            </div>
+          )}
 
           {tab === 'settings' && (
             <div className="max-w-2xl space-y-4">
               <h2 className="font-display text-3xl font-bold">Настройки</h2>
               <div className="glass p-5">{ramSlider}</div>
               <Updates update={update} />
-              <div className="glass p-5">
+              <section className="glass p-5 space-y-3">
+                <h3 className="font-semibold">Java и папка игры</h3>
+                <div className="flex flex-wrap gap-2">
+                  <input value={javaPath} onChange={(event) => changeJavaPath(event.target.value)} placeholder="Автоматическая Java Runtime" className="min-w-0 flex-1" />
+                  <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" disabled={busy} onClick={chooseJava}>Выбрать Java</button>
+                  {javaPath && <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" disabled={busy} onClick={() => changeJavaPath('')}>Авто</button>}
+                </div>
+                <p className="text-xs text-zinc-500">Ручная Java проверяется по версии, требуемой Mojang; при пустом поле лаунчер загрузит runtime с проверкой SHA-256.</p>
+                <div className="flex flex-wrap gap-2">
+                  <input value={gameDirectory} onChange={(event) => changeGameDirectory(event.target.value)} placeholder={`Папка профиля по умолчанию: ${version}-${loader}`} className="min-w-0 flex-1" />
+                  <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" disabled={busy} onClick={chooseGameDirectory}>Обзор</button>
+                  {gameDirectory && <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" disabled={busy} onClick={() => changeGameDirectory('')}>Сбросить</button>}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" disabled={busy} onClick={() => openDiagnostics('logs')}>Открыть логи</button>
+                  <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" disabled={busy} onClick={() => openDiagnostics('crash-reports')}>Crash Reports</button>
+                  <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" disabled={busy || !version} onClick={verifyClientJar}>Проверить клиентский JAR</button>
+                </div>
+                {verifyStatus && <p className="text-sm text-zinc-400">{verifyStatus}</p>}
+              </section>
+              <div className="glass p-5 space-y-3">
                 <p className="text-sm text-zinc-400 mb-2">JVM-аргументы, подбираются автоматически</p>
                 <code className="text-sm text-neon break-all select-text">{args.join(' ')}</code>
+                <label className="block text-sm text-zinc-400">
+                  Дополнительные JVM Arguments
+                  <textarea value={customJvmArgs} onChange={(event) => changeJvmArgs(event.target.value)} rows={3} maxLength={8192} className="block w-full mt-2 rounded-lg border border-white/10 bg-black/30 p-3 text-white font-mono text-xs" placeholder="-XX:+UseG1GC" />
+                </label>
               </div>
+              {configError && <p className="glass p-3 text-sm text-neon">{configError}</p>}
             </div>
           )}
 
@@ -401,11 +784,40 @@ export default function App() {
             <div className="max-w-md space-y-4">
               <h2 className="font-display text-3xl font-bold">Профиль</h2>
               <label className="glass p-5 flex flex-col gap-2 text-sm text-zinc-400">
-                Ник для офлайн-режима
-                <input type="text" value={nick} maxLength={16} onChange={(e) => updateActiveNick(e.target.value)} />
-                {!nickOk && <span className="text-neon">От 3 до 16 символов: латиница, цифры и _</span>}
+                {activeAccount?.type === 'microsoft' ? 'Ник Minecraft' : 'Ник для офлайн-режима'}
+                <input type="text" value={nick} maxLength={16} disabled={activeAccount?.type === 'microsoft'} onChange={(e) => updateActiveNick(e.target.value)} />
+                {activeAccount?.type !== 'microsoft' && !nickOk && <span className="text-neon">От 3 до 16 символов: латиница, цифры и _</span>}
               </label>
-              <button disabled className="w-full glass p-4 text-zinc-500">Вход через Microsoft появится позже</button>
+              <section className="glass p-4 space-y-3">
+                <div>
+                  <p className="font-semibold">Официальный вход Microsoft</p>
+                  <p className="mt-1 text-xs text-zinc-400">Вход по коду устройства через Microsoft OAuth → Xbox Live → Minecraft Services. Пароль вводится только на официальной странице Microsoft.</p>
+                </div>
+                <label className="block text-xs text-zinc-400">
+                  Публичный OAuth Client ID приложения
+                  <input value={microsoftClientId} onChange={(event) => setMicrosoftClientId(event.target.value)} className="block w-full mt-2" placeholder="GUID регистрации приложения" />
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="px-3 py-2 rounded-lg bg-red/20 text-neon hover:bg-red/30 disabled:opacity-40" disabled={authBusy || !!deviceLogin || !microsoftClientId.trim()} onClick={startMicrosoftLogin}>
+                    {authBusy ? 'Подключение…' : 'Войти через Microsoft'}
+                  </button>
+                  {deviceLogin && (
+                    <>
+                      <button type="button" className="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-sm" onClick={() => api.openMicrosoftLogin()}>
+                        Открыть страницу входа
+                      </button>
+                      <button type="button" className="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-sm" onClick={cancelMicrosoftLogin}>Отмена</button>
+                    </>
+                  )}
+                </div>
+                {deviceLogin && <div className="rounded-lg border border-white/10 bg-black/20 p-3 text-sm">
+                  <p className="text-zinc-400">{deviceLogin.message}</p>
+                  <p className="mt-2 text-neon font-mono text-lg select-text">{deviceLogin.userCode}</p>
+                  <p className="mt-1 text-xs text-zinc-500">Код действителен около {Math.ceil(deviceLogin.expiresIn / 60)} мин.</p>
+                </div>}
+                {authStatus && <p className="text-sm text-zinc-400">{authStatus}</p>}
+              </section>
+              {configError && <p className="glass p-3 text-sm text-neon">{configError}</p>}
             </div>
           )}
         </main>

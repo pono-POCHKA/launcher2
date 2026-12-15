@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 const api = window.launcher
-const LOADERS = ['fabric', 'quilt', 'neoforge', 'forge']
+const LOADERS = ['vanilla', 'fabric', 'forge', 'neoforge', 'quilt']
 const clean = (e) => String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 const Btn = (p) => <button {...p} className={`px-3 py-1.5 rounded-lg text-sm bg-white/10 hover:bg-white/20 disabled:opacity-40 ${p.className || ''}`} />
 
-export default function Mods({ version, loader, setLoader }) {
+export default function Mods({ version, loader, setLoader, profileId, gameDirectory, onProfileImported }) {
   const [kind, setKind] = useState('mods')
   const [view, setView] = useState('installed')
   const [items, setItems] = useState([])
@@ -13,13 +13,20 @@ export default function Mods({ version, loader, setLoader }) {
   const [busy, setBusy] = useState(null)
   const [msg, setMsg] = useState('')
   const [prog, setProg] = useState(null)
-  const inst = { version, loader }
+  const inst = { version, loader, profileId, gameDirectory }
 
   const refresh = useCallback(() => {
     if (version) api.content(kind, 'list', inst).then(setItems).catch((e) => setMsg(clean(e)))
   }, [kind, version, loader])
   useEffect(refresh, [refresh])
-  useEffect(() => { api.onProgress((p) => setProg(p.total ? `${p.name}: ${Math.round((p.done / p.total) * 100)}%` : p.name)) }, [])
+  useEffect(() => {
+    const removeContentListener = api.onProgress((p) => setProg(p.total ? `${p.name}: ${Math.round((p.done / p.total) * 100)}%` : p.name))
+    const removePackListener = api.onModpackProgress((p) => setProg(p.message || `${p.name || p.phase}: ${p.completed || 0}/${p.total || '?'}`))
+    return () => {
+      removeContentListener?.()
+      removePackListener?.()
+    }
+  }, [])
 
   // fn возвращает текст для сообщения об успехе
   const run = async (key, fn) => {
@@ -30,33 +37,45 @@ export default function Mods({ version, loader, setLoader }) {
   const search = (e) => {
     e.preventDefault()
     run('search', async () => {
-      const r = await api.search({ query, gameVersion: version, loader, projectType: kind === 'mods' ? 'mod' : 'resourcepack' })
+      const projectType = kind === 'mods' ? 'mod' : kind === 'shaders' ? 'shader' : 'resourcepack'
+      const r = await api.search({ query, gameVersion: version, loader, projectType })
       setHits(r.hits)
       return r.hits.length ? '' : 'Ничего не найдено для этой версии'
     })
   }
   const preset = (id) => run('preset', async () => {
-    const r = await api.preset(inst, id)
-    const bad = r.filter((x) => x.error && !/Уже установлен/.test(x.error))
-    return bad.length ? bad.map((x) => `${x.slug}: ${x.error}`).join('; ') : 'Сборка установлена'
+    const added = await api.preset(inst, id)
+    return added.length ? `Пак установлен, новых модов: ${added.length}` : 'Все моды пака уже установлены'
   })
   const have = new Set(items.map((i) => i.projectId))
+  const importModpack = () => run('modpack', async () => {
+    const result = await api.importModpack()
+    if (result.canceled) return ''
+    onProfileImported?.(result.config, result.profile)
+    return `Профиль «${result.profile.name}» создан, импортировано файлов: ${result.result.installedFiles}`
+  })
+  const importLocalJar = () => run('local-import', async () => {
+    const result = await api.importLocalMod(inst)
+    return result.canceled ? '' : `Импортирован локальный JAR: ${result.title}. Зависимости и диапазон версий из его метаданных автоматически не проверяются.`
+  })
 
   return (
     <div className="max-w-3xl space-y-3">
       <div className="flex items-center justify-between gap-3 flex-wrap">
-        <h2 className="font-display text-3xl font-bold">{kind === 'mods' ? 'Моды' : 'Ресурспаки'}</h2>
+        <h2 className="font-display text-3xl font-bold">{kind === 'mods' ? 'Моды' : kind === 'shaders' ? 'Шейдеры' : 'Ресурспаки'}</h2>
         <div className="flex gap-2 items-center">
-          <select value={loader} onChange={(e) => setLoader(e.target.value)} aria-label="Загрузчик">
+          <label className="text-xs text-zinc-500">Загрузчик
+            <select value={loader} onChange={(e) => setLoader(e.target.value)} aria-label="Загрузчик">
             {LOADERS.map((l) => <option key={l}>{l}</option>)}
-          </select>
+            </select>
+          </label>
           <Btn onClick={() => api.openFolder(inst, kind).catch((e) => setMsg(clean(e)))}>Открыть папку</Btn>
         </div>
       </div>
       <p className="text-zinc-500 text-sm">Папка игры: {version}-{loader}</p>
 
       <div className="flex gap-2 flex-wrap">
-        {[['mods', 'Моды'], ['resourcepacks', 'Ресурспаки']].map(([k, t]) => (
+        {[['mods', 'Моды'], ['resourcepacks', 'Ресурспаки'], ['shaders', 'Шейдеры']].map(([k, t]) => (
           <Btn key={k} onClick={() => { setKind(k); setHits([]) }} className={kind === k ? '!bg-red/30 text-neon' : ''}>{t}</Btn>
         ))}
         <span className="w-px bg-white/10" />
@@ -75,8 +94,10 @@ export default function Mods({ version, loader, setLoader }) {
         <>
           {kind === 'mods' && (
             <div className="flex gap-2 flex-wrap">
-              <Btn disabled={!!busy} onClick={() => preset('performance')}>Оптимизация: Sodium, Lithium, FerriteCore</Btn>
+              <Btn disabled={!!busy} onClick={() => preset('performance')}>Performance Pack · 8 модов</Btn>
               <Btn disabled={!!busy} onClick={() => preset('shaders')}>Оптимизация + шейдеры (Iris)</Btn>
+              <Btn disabled={!!busy || loader === 'vanilla'} onClick={importLocalJar}>Импортировать JAR</Btn>
+              <Btn disabled={!!busy} onClick={importModpack}>Импортировать .mrpack</Btn>
             </div>
           )}
           {!items.length && <p className="text-zinc-500">Пока пусто. Откройте «Поиск» или поставьте готовую сборку.</p>}

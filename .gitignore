@@ -1,6 +1,9 @@
 node_modules/
 dist/
 release/
+/client-core/build/
+/minecraft-client/.gradle/
+/minecraft-client/build/
 *.log
 .env
 .env.*

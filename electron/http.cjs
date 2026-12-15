@@ -56,15 +56,30 @@ async function hashFile(file, algo) {
 }
 
 /** Скачивает в .part, сверяет хэш и только потом переименовывает */
-async function downloadFile(url, dest, { sha1, sha512, onProgress } = {}) {
+async function downloadFile(url, dest, { sha1, sha512, maxBytes, allowedHosts, onProgress } = {}) {
   await fsp.mkdir(path.dirname(dest), { recursive: true })
   const tmp = dest + '.part'
   const res = await request(url, { timeout: 60000 })
   if (!res.ok) throw new HttpError(res.status, url)
+  const finalUrl = new URL(res.url || url)
+  if (finalUrl.protocol !== 'https:' || (allowedHosts && !allowedHosts.includes(finalUrl.hostname.toLowerCase()))) {
+    throw new Error('Файл перенаправлен на недоверенный адрес')
+  }
   const total = Number(res.headers.get('content-length')) || 0
+  if (Number.isFinite(maxBytes) && maxBytes >= 0 && total > maxBytes) {
+    throw new Error('Загружаемый файл превышает размер из manifest')
+  }
   let done = 0
   const counter = new Transform({
-    transform(chunk, _e, cb) { done += chunk.length; onProgress?.(done, total); cb(null, chunk) }
+    transform(chunk, _e, cb) {
+      done += chunk.length
+      if (Number.isFinite(maxBytes) && maxBytes >= 0 && done > maxBytes) {
+        cb(new Error('Загружаемый файл превышает размер из manifest'))
+        return
+      }
+      onProgress?.(done, total)
+      cb(null, chunk)
+    }
   })
   try {
     await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(tmp))

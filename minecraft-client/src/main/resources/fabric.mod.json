@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "redlauncher",
+  "version": "${version}",
+  "name": "RED LAUNCHER Client",
+  "description": "RED LAUNCHER client features: configurable HUD, cosmetics, local social tools and entity snapshot replays.",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.redlauncher.fabric.RedLauncherClient"
+    ]
+  },
+  "mixins": [
+    "redlauncher.client.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import Mods from './Mods.jsx'
 import Profiles from './Profiles.jsx'
 import Updates from './Updates.jsx'
-import { createPresenceService } from './presenceService.js'
+import { createPresenceService, isAllowedPresenceEndpoint } from './presenceService.mjs'
 import brandMark from './assets/brand-mark.svg'
 import heroWorld from './assets/voxel-hero.svg'
 import newsUpdate from './assets/news-update.svg'
@@ -20,13 +20,18 @@ const TABS = [
   ['profile', 'Профиль', 'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21c0-4 4-6 8-6s8 2 8 6']
 ]
 // настройки переживают перезапуск
-function useStored(key, initial) {
+function useStored(key, initial, normalize = (value) => value) {
   const [value, setValue] = useState(() => {
-    try { return JSON.parse(localStorage.getItem(key)) ?? initial } catch { return initial }
+    try { return normalize(JSON.parse(localStorage.getItem(key)) ?? initial) } catch { return normalize(initial) }
   })
   useEffect(() => { localStorage.setItem(key, JSON.stringify(value)) }, [key, value])
   return [value, setValue]
 }
+
+const normalizeFriends = (value) => Array.isArray(value)
+  ? value.filter((friend) => friend && typeof friend.id === 'string' && typeof friend.nick === 'string')
+    .map((friend) => ({ ...friend, status: 'offline', detail: '', lastSeen: null }))
+  : []
 
 const startMicrosoftLogin = async () => {
   setAuthBusy(true)
@@ -77,20 +82,23 @@ export default function App() {
   const [accounts, setAccounts] = useStored('launcher.accounts', [{ id: 'default-player', nick: 'Player' }])
   const [activeAccountId, setActiveAccountId] = useStored('launcher.activeAccount', 'default-player')
   const [microsoftClientId, setMicrosoftClientId] = useStored('launcher.microsoftClientId', '')
+  const [presenceEndpoint, setPresenceEndpoint] = useStored('launcher.presenceEndpoint', '')
+  const [presenceEndpointDraft, setPresenceEndpointDraft] = useState(presenceEndpoint)
+  const [presenceError, setPresenceError] = useState('')
+  const [presenceConnected, setPresenceConnected] = useState(false)
   const [authStatus, setAuthStatus] = useState('')
   const [deviceLogin, setDeviceLogin] = useState(null)
   const [authBusy, setAuthBusy] = useState(false)
   const [friends, setFriends] = useStored('launcher.friends', [
-    { id: 'friend-steve', nick: 'Steve', status: 'playing' },
-    { id: 'friend-alex', nick: 'Alex', status: 'online' },
+    { id: 'friend-steve', nick: 'Steve', status: 'offline' },
+    { id: 'friend-alex', nick: 'Alex', status: 'offline' },
     { id: 'friend-minecrafter', nick: 'MineCrafter', status: 'offline' }
-  ])
+  ], normalizeFriends)
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const [accountModalOpen, setAccountModalOpen] = useState(false)
   const [accountName, setAccountName] = useState('')
   const [friendModalOpen, setFriendModalOpen] = useState(false)
   const [friendName, setFriendName] = useState('')
-  const [friendStatus, setFriendStatus] = useState('offline')
   const [loader, setLoader] = useStored('loader', 'fabric')
   const [launcherConfig, setLauncherConfig] = useState(null)
   const [configError, setConfigError] = useState('')
@@ -113,9 +121,11 @@ export default function App() {
   const activeAccount = accounts.find((account) => account.id === activeAccountId) || accounts[0]
   const activeNick = activeAccount?.nick || nick
   const activeProfile = launcherConfig?.profiles?.find((profile) => profile.id === launcherConfig.activeProfileId)
-  const onlineFriends = friends.filter((friend) => friend.status !== 'offline').length
+  const onlineFriends = friends.filter((friend) => friend.status === 'online' || friend.status === 'playing').length
+  const friendNamesKey = friends.map((friend) => friend.nick).join('\u0000')
   const presenceRef = useRef(null)
-  const gameRunningRef = useRef(false)
+  const friendNamesRef = useRef([])
+  friendNamesRef.current = friendNamesKey ? friendNamesKey.split('\u0000') : []
   const busy = launchState !== 'idle'
 
   const persistConfig = async (next) => {
@@ -320,31 +330,56 @@ export default function App() {
 
   useEffect(() => {
     if (!activeNick) return
+    setFriends((current) => {
+      const next = current.map((friend) => ({ ...friend, status: 'offline', detail: '', lastSeen: null }))
+      const unchanged = current.every((friend, index) =>
+        friend.status === next[index].status && friend.detail === next[index].detail && friend.lastSeen === next[index].lastSeen
+      )
+      return unchanged ? current : next
+    })
     const service = createPresenceService({
+      endpoint: presenceEndpoint,
+      requestImpl: (friendNames) => api.syncPresence(friendNames),
       onStatuses: (presence) => {
+        const byNick = new Map(presence.map((item) => [item.nick.toLowerCase(), item]))
         setFriends((current) => current.map((friend) => {
-          const remote = presence.find((item) => item.nick.toLowerCase() === friend.nick.toLowerCase())
-          return remote ? { ...friend, status: remote.status, detail: remote.detail } : friend
+          const remote = byNick.get(friend.nick.toLowerCase())
+          if (!remote || (
+            friend.status === remote.status
+            && friend.detail === remote.detail
+            && friend.lastSeen === remote.lastSeen
+          )) return friend
+          return { ...friend, status: remote.status, detail: remote.detail, lastSeen: remote.lastSeen }
         }))
-      }
+      },
+      onConnectionChange: setPresenceConnected
     })
     presenceRef.current = service
-    service.start(activeNick)
-    const syncTimer = setInterval(() => {
-      service.sync(friends.map((friend) => friend.nick))
-    }, 20000)
-    const handleBeforeUnload = () => service.stop()
-    window.addEventListener('beforeunload', handleBeforeUnload)
-    return () => {
-      clearInterval(syncTimer)
-      window.removeEventListener('beforeunload', handleBeforeUnload)
-      service.stop()
+    let active = true
+    const removePresenceConnection = api.onPresenceConnection?.(setPresenceConnected)
+    api.configurePresence({ endpoint: presenceEndpoint, username: activeNick })
+      .then(() => {
+        if (active) service.start(friendNamesRef.current)
+      })
+      .catch(() => setPresenceConnected(false))
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void service.sync(friendNamesRef.current)
     }
-  }, [activeNick])
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      active = false
+      removePresenceConnection?.()
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      service.stop()
+      if (presenceRef.current === service) presenceRef.current = null
+    }
+  }, [activeNick, presenceEndpoint])
 
   useEffect(() => {
-    presenceRef.current?.sync(friends.map((friend) => friend.nick))
-  }, [friends])
+    if (!presenceRef.current) return
+    const friendNames = friendNamesKey ? friendNamesKey.split('\u0000') : []
+    void presenceRef.current.sync(friendNames)
+  }, [friendNamesKey])
 
   useEffect(() => {
     const removeProgressListener = api.onLaunchProgress?.((state) => {
@@ -353,11 +388,9 @@ export default function App() {
     })
     const removeGameStateListener = api.onGameState?.((state) => {
       const playing = state.status === 'playing'
-      gameRunningRef.current = playing
       setLaunchState(playing ? 'playing' : 'idle')
       setProgress(playing ? 100 : null)
       setLaunchStatus(playing ? `Minecraft ${state.version} запущен` : (state.error || 'Готов к запуску'))
-      presenceRef.current?.update(playing ? 'playing' : 'online', playing ? `Minecraft ${state.version}` : '')
     })
     return () => {
       removeProgressListener?.()
@@ -462,7 +495,6 @@ export default function App() {
       setLaunchState('idle')
       setProgress(null)
       setLaunchStatus(String(error?.message || error).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
-      presenceRef.current?.update('online')
     }
   }
 
@@ -476,14 +508,11 @@ export default function App() {
   const switchAccount = (account) => {
     setActiveAccountId(account.id)
     setNick(account.nick)
-    presenceRef.current?.setUsername(account.nick)
-    presenceRef.current?.update(gameRunningRef.current ? 'playing' : 'online')
     setAccountMenuOpen(false)
   }
 
   const updateActiveNick = (nextNick) => {
     setNick(nextNick)
-    presenceRef.current?.setUsername(nextNick)
     setAccounts((current) => current.map((account) =>
       account.id === activeAccountId ? { ...account, nick: nextNick } : account
     ))
@@ -523,11 +552,20 @@ export default function App() {
     if (!nextName) return
     setFriends((current) => [
       ...current,
-      { id: `friend-${Date.now()}`, nick: nextName.slice(0, 16), status: friendStatus }
+      { id: `friend-${Date.now()}`, nick: nextName.slice(0, 16), status: 'offline', detail: '', lastSeen: null }
     ])
     setFriendName('')
-    setFriendStatus('offline')
     setFriendModalOpen(false)
+  }
+
+  const savePresenceEndpoint = () => {
+    const endpoint = presenceEndpointDraft.trim()
+    if (endpoint && !isAllowedPresenceEndpoint(endpoint)) {
+      setPresenceError('Используйте HTTPS URL; HTTP разрешён только для localhost')
+      return
+    }
+    setPresenceError('')
+    setPresenceEndpoint(endpoint)
   }
 
   const removeFriend = (friendId) => setFriends((current) => current.filter((friend) => friend.id !== friendId))
@@ -669,7 +707,7 @@ export default function App() {
                             <i className={`status-dot ${friend.status}`} />
                           </span>
                           <span className="friend-name" title={friend.nick}>{friend.nick}</span>
-                          <span className={`friend-status ${friend.status}`}>{statusText}</span>
+                          <span className={`friend-status ${friend.status}`} title={friend.detail || statusText}>{statusText}</span>
                           <button type="button" className="friend-remove" onClick={() => removeFriend(friend.id)} aria-label={`Удалить ${friend.nick}`} title="Удалить друга">×</button>
                         </div>
                       )
@@ -755,6 +793,38 @@ export default function App() {
               <h2 className="font-display text-3xl font-bold">Настройки</h2>
               <div className="glass p-5">{ramSlider}</div>
               <Updates update={update} />
+              <section className="glass p-5 space-y-3">
+                <h3 className="font-semibold">Автоматические статусы друзей</h3>
+                <label className="block text-sm text-zinc-400">
+                  HTTPS URL сервера presence
+                  <input
+                    type="url"
+                    value={presenceEndpointDraft}
+                    onChange={(event) => setPresenceEndpointDraft(event.target.value)}
+                    className="block w-full mt-2"
+                    placeholder="https://example.com/api/presence"
+                  />
+                </label>
+                <div className="flex items-center gap-2">
+                  <button type="button" className="px-3 py-2 rounded-lg bg-red/20 text-neon hover:bg-red/30" onClick={savePresenceEndpoint}>
+                    Сохранить сервер
+                  </button>
+                  {presenceEndpoint && <button type="button" className="px-3 py-2 rounded-lg bg-white/10 text-sm" onClick={() => {
+                    setPresenceEndpointDraft('')
+                    setPresenceEndpoint('')
+                    setPresenceError('')
+                  }}>Отключить</button>}
+                </div>
+                <p className="text-xs text-zinc-500">
+                  Heartbeat отправляется каждые 18 секунд. Без heartbeat статус истекает через 40 секунд; сервер должен возвращать lastSeen для каждого друга.
+                </p>
+                {presenceError && <p className="text-xs text-neon">{presenceError}</p>}
+                <p className={`text-xs ${presenceConnected ? 'text-emerald-400' : 'text-zinc-500'}`}>
+                  {presenceEndpoint
+                    ? (presenceConnected ? 'Сервер статусов подключён' : 'Нет связи с сервером статусов')
+                    : 'Сервер статусов не настроен; друзья отображаются офлайн'}
+                </p>
+              </section>
               <section className="glass p-5 space-y-3">
                 <h3 className="font-semibold">Java и папка игры</h3>
                 <div className="flex flex-wrap gap-2">
@@ -874,14 +944,6 @@ export default function App() {
             <label className="modal-label">
               Никнейм
               <input type="text" value={friendName} maxLength={16} onChange={(event) => setFriendName(event.target.value)} placeholder="Имя друга" autoFocus />
-            </label>
-            <label className="modal-label">
-              Статус
-              <select value={friendStatus} onChange={(event) => setFriendStatus(event.target.value)}>
-                <option value="offline">Не в сети</option>
-                <option value="online">В сети</option>
-                <option value="playing">Играет</option>
-              </select>
             </label>
             <button type="submit" className="modal-submit" disabled={!friendName.trim()}>Добавить</button>
           </form>

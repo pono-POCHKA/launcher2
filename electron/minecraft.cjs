@@ -51,6 +51,38 @@ function parseMavenVersions(xml) {
   return [...String(xml).matchAll(/<version>([^<]+)<\/version>/g)].map((match) => match[1].trim())
 }
 
+function isProcessRunning(child) {
+  return Boolean(child && child.exitCode === null && child.signalCode === null)
+}
+
+function watchMinecraftProcess(child, version, onState, onExit = () => {}) {
+  let processFinished = false
+  const finish = (state) => {
+    if (processFinished) return
+    processFinished = true
+    onExit()
+    onState({ status: 'online', ...state })
+  }
+  const finishFromExit = (code, signal) => {
+    finish({
+      exitCode: code,
+      signal,
+      error: code === 0
+        ? ''
+        : code !== null
+          ? `Minecraft завершился с кодом ${code}`
+          : `Minecraft завершился по сигналу ${signal || 'неизвестно'}`
+    })
+  }
+
+  child.once('error', (error) => finish({ error: error.message }))
+  child.once('exit', finishFromExit)
+  child.once('close', finishFromExit)
+
+  if (isProcessRunning(child)) onState({ status: 'playing', version })
+  else finishFromExit(child.exitCode, child.signalCode)
+}
+
 function extractRuntimeZip(archivePath, destination) {
   return new Promise((resolve, reject) => {
     const root = path.resolve(destination)
@@ -437,7 +469,7 @@ class MinecraftLauncher extends EventEmitter {
   }
 
   async launch({ version, nick, ram, loader = 'fabric', profileId = '', loaderVersion = '', javaPath: manualJavaPath = '', jvmArgs = '', gameDirectory = '', authorization = null }) {
-    if (this.launching || (this.process && !this.process.killed)) {
+    if (this.launching || isProcessRunning(this.process)) {
       throw new Error('Minecraft уже запускается или работает')
     }
     if (typeof version !== 'string' || !/^[\w.+-]{1,64}$/.test(version)) throw new Error('Некорректная версия Minecraft')
@@ -502,19 +534,11 @@ class MinecraftLauncher extends EventEmitter {
       }
 
       this.process = child
-      this._reportProgress(100, `Minecraft ${version} запущен`)
-      this.emit('state', { status: 'playing', version })
-      child.once('error', (error) => {
-        this.process = null
-        this.emit('state', { status: 'online', error: error.message })
-      })
-      child.once('close', (code) => {
-        this.process = null
-        this.emit('state', {
-          status: 'online',
-          exitCode: code,
-          error: code === 0 ? '' : `Minecraft завершился с кодом ${code}`
-        })
+      watchMinecraftProcess(child, version, (state) => {
+        if (state.status === 'playing') this._reportProgress(100, `Minecraft ${version} запущен`)
+        this.emit('state', state)
+      }, () => {
+        if (this.process === child) this.process = null
       })
       return { started: true, pid: child.pid, loaderVersion: installedLoader.loaderVersion, clientJarRepaired: base.repaired }
     } finally {
@@ -523,8 +547,10 @@ class MinecraftLauncher extends EventEmitter {
   }
 
   stop() {
-    if (this.process && !this.process.killed) this.process.kill()
+    if (isProcessRunning(this.process) && !this.process.killed) {
+      this.process.kill()
+    }
   }
 }
 
-module.exports = { MinecraftLauncher, parseJvmArgs, parseMavenVersions }
+module.exports = { MinecraftLauncher, isProcessRunning, parseJvmArgs, parseMavenVersions, watchMinecraftProcess }

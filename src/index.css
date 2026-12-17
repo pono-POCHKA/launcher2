@@ -104,6 +104,24 @@ input[type=range] { accent-color:#FF1E27; width:100% }
 .modal-submit { width:100%; height:42px; margin-top:18px; border-radius:10px; background:linear-gradient(180deg,#ff1e27,#b5060f); color:#fff; font-weight:700 }
 .modal-submit:disabled { filter:saturate(.4) brightness(.65); cursor:not-allowed }
 
+.import-client-modal { width:min(520px,calc(100vw - 32px)); max-height:min(720px,calc(100vh - 32px)); overflow-y:auto }
+.import-source-button { width:100%; min-height:58px; display:flex; flex-direction:column; align-items:flex-start; justify-content:center; gap:4px; padding:10px 12px; border:1px solid rgb(255 255 255 / .09); border-radius:10px; background:rgb(255 255 255 / .035); color:#f5f5f7; text-align:left }
+.import-source-button small { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#85858f; font-size:10px }
+.import-preview { display:grid; grid-template-columns:1fr 1fr; gap:7px; margin-top:12px }
+.import-option { min-height:48px; display:flex; align-items:center; gap:9px; padding:8px 9px; border:1px solid rgb(255 255 255 / .07); border-radius:9px; background:rgb(0 0 0 / .16); color:#d8d8de }
+.import-option input { width:15px; height:15px; accent-color:#ff1e27 }
+.import-option span { min-width:0; display:flex; flex-direction:column; gap:2px }
+.import-option b { font-size:11px }
+.import-option small { color:#85858f; font-size:10px }
+.import-warning { grid-column:1/-1; margin:2px 0; padding:8px 9px; border:1px solid rgb(255 183 77 / .18); border-radius:8px; background:rgb(255 183 77 / .07); color:#dcb66e; font-size:10px }
+.import-preview .modal-label { grid-column:1/-1; margin-top:4px }
+.import-progress { margin-top:14px }
+.import-progress-track { height:5px; margin-top:7px; overflow:hidden; border-radius:999px; background:rgb(255 255 255 / .07) }
+.import-progress-track i { display:block; height:100%; border-radius:999px; background:linear-gradient(90deg,#b5060f,#ff1e27); transition:width .12s linear }
+.import-report { display:flex; flex-direction:column; gap:4px; margin-top:12px; padding:9px 10px; border:1px solid rgb(67 209 125 / .16); border-radius:9px; background:rgb(67 209 125 / .05); color:#b9cbbf; font-size:11px }
+.import-report.has-errors { border-color:rgb(255 30 39 / .22); background:rgb(255 30 39 / .05); color:#d7b7ba }
+.import-report small { color:#85858f }
+
 @media (max-width:1050px) {
   .home-bottom-grid { grid-template-columns:minmax(220px,1fr) minmax(280px,.85fr) }
   .news-card { min-height:110px }

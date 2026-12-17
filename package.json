@@ -6,7 +6,7 @@
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on tcp:127.0.0.1:5173 && electron .\"",
-    "test": "node electron/jvm.test.cjs && node electron/content.test.cjs && node electron/minecraft.test.cjs && node electron/updater-error.test.cjs && node electron/launcher-config.test.cjs && node electron/mrpack.test.cjs && node electron/persistence.test.cjs && node electron/http.test.cjs",
+    "test": "node electron/jvm.test.cjs && node electron/content.test.cjs && node electron/minecraft.test.cjs && node electron/presence.test.cjs && node src/presenceService.test.mjs && node electron/import-client.test.cjs && node electron/updater-error.test.cjs && node electron/launcher-config.test.cjs && node electron/mrpack.test.cjs && node electron/persistence.test.cjs && node electron/http.test.cjs",
     "dist": "vite build && electron-builder --win",
     "release": "vite build && electron-builder --win --publish always"
   },

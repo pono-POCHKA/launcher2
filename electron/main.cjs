@@ -12,6 +12,8 @@ const { LauncherConfigStore, normalizeConfig } = require('./launcher-config.cjs'
 const { inspectPack, packLoader, installMrpack } = require('./mrpack.cjs')
 const { MicrosoftAuth, LOGIN_URL } = require('./microsoft-auth.cjs')
 const { isPathWithin, migrateGameData, migrateLegacyDefaultGameData, migrateLegacyUserData } = require('./persistence.cjs')
+const { PresencePublisher } = require('./presence.cjs')
+const { scanClient, importFromClient } = require('./import-client.cjs')
 
 const legacyUserDataDirectory = app.getPath('userData')
 const persistentUserDataDirectory = path.join(app.getPath('appData'), '.bibil_aClient')
@@ -46,6 +48,7 @@ const paths = {
 }
 const configStore = new LauncherConfigStore(path.join(app.getPath('userData'), 'launcher-config.json'))
 const microsoftAuth = new MicrosoftAuth({ userDataPath: app.getPath('userData'), safeStorage })
+const presence = new PresencePublisher()
 const modrinth = new ModrinthClient()
 const content = {
   mods: new Content({ paths, modrinth, kind: 'mods' }),
@@ -59,7 +62,11 @@ const minecraft = new MinecraftLauncher({
 let win, updater
 const send = (ch, p) => { if (win && !win.isDestroyed()) win.webContents.send(ch, p) }
 minecraft.on('progress', (p) => send('mc:progress', p))
-minecraft.on('state', (s) => send('mc:game-state', s))
+minecraft.on('state', (s) => {
+  void presence.setStatus(s.status === 'playing' ? 'playing' : 'online', s.status === 'playing' ? `Minecraft ${s.version}` : '')
+  send('mc:game-state', s)
+})
+presence.on('connection', (connected) => send('presence:connection', connected))
 microsoftAuth.on('state', (s) => send('auth:state', s))
 
 function createWindow() {
@@ -202,6 +209,11 @@ handle('sys:hardware', async () => {
   }
 })
 handle('mc:jvm', (ram, version) => jvmArgs(Number(ram), String(version)))
+handle('presence:configure', (config = {}) => presence.configure({
+  endpoint: config.endpoint,
+  username: config.username
+}))
+handle('presence:sync', (friendNames) => presence.sync(friendNames))
 handle('mc:versions', async () => {
   try {
     const res = await fetch('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', { signal: AbortSignal.timeout(6000) })
@@ -369,6 +381,30 @@ handle('launcher:choose-directory', async () => {
   })
   return selected.canceled ? '' : selected.filePaths[0]
 })
+handle('launcher:import-client:scan', async () => {
+  const selected = await dialog.showOpenDialog(win, {
+    title: 'Выбрать папку другого Minecraft-клиента',
+    properties: ['openDirectory']
+  })
+  if (selected.canceled || !selected.filePaths[0]) return { canceled: true }
+  return { canceled: false, ...(await scanClient(selected.filePaths[0])) }
+})
+handle('launcher:import-client', async ({ source, profileId, selections, conflictMode }) => {
+  if (typeof source !== 'string' || !source) throw new Error('Исходная папка не выбрана')
+  if (!/^[a-z0-9-]{1,48}$/.test(String(profileId || ''))) throw new Error('Целевой профиль не выбран')
+  const config = await readLauncherConfig()
+  const profile = config.profiles.find((item) => item.id === profileId)
+  if (!profile) throw new Error('Целевой профиль не найден')
+  if (!['skip', 'backup'].includes(conflictMode)) throw new Error('Некорректный режим конфликтов')
+  const targetDirectory = paths.instanceDir(profile)
+  return importFromClient({
+    root: source,
+    targetDirectory,
+    selections: selections && typeof selections === 'object' ? selections : {},
+    conflictMode,
+    onProgress: (progress) => send('import-client:progress', progress)
+  })
+})
 handle('launcher:choose-java', async () => {
   const selected = await dialog.showOpenDialog(win, {
     title: 'Выбрать Java Runtime',
@@ -434,3 +470,14 @@ app.whenReady().then(() => {
   })()
 })
 app.on('window-all-closed', () => app.quit())
+
+let quittingAfterPresence = false
+app.on('before-quit', (event) => {
+  if (quittingAfterPresence) return
+  const shutdown = presence.shutdown()
+  if (!shutdown) return
+
+  event.preventDefault()
+  quittingAfterPresence = true
+  void shutdown.finally(() => app.exit(0))
+})

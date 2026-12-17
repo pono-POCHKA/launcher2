@@ -48,7 +48,7 @@ Minecraft runtime, библиотеки и версии хранятся отд�
     .\minecraft-client\gradlew.bat -p .\minecraft-client build
     powershell -ExecutionPolicy Bypass -File .\client-core\build.ps1
 
-Готовый Fabric JAR: `minecraft-client/build/libs/red-launcher-client-1.0.4.jar`. Он предназначен для Fabric 1.21.11; другие версии Minecraft и загрузчики требуют отдельных проверенных адаптеров.
+Готовый Fabric JAR: `minecraft-client/build/libs/red-launcher-client-1.0.6.jar`. Он предназначен для Fabric 1.21.11; другие версии Minecraft и загрузчики требуют отдельных проверенных адаптеров.
 
 JAR независимой core-библиотеки создаётся в `client-core\build\libs\red-launcher-client-core.jar`.
 

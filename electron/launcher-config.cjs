@@ -3,6 +3,7 @@
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const crypto = require('node:crypto')
+const { readJsonFile } = require('./json-safe.cjs')
 
 const LOADERS = new Set(['vanilla', 'fabric', 'forge', 'neoforge', 'quilt'])
 const PRESETS = new Set(['PvP Preset', 'Survival Preset', 'SkyBlock Preset', 'Performance Preset', 'Custom Preset'])
@@ -110,14 +111,20 @@ class LauncherConfigStore {
   }
 
   async read() {
-    let raw
+    const stored = await readJsonFile(this.filePath, null, { label: 'конфигурация лаунчера' })
+    if (!stored) return defaultConfig()
     try {
-      raw = await fs.readFile(this.filePath, 'utf8')
+      return normalizeConfig(stored)
     } catch (error) {
-      if (error.code === 'ENOENT') return defaultConfig()
-      throw error
+      await this._backupCorruptFile()
+      return defaultConfig()
     }
-    return normalizeConfig(JSON.parse(raw))
+  }
+
+  async _backupCorruptFile() {
+    try {
+      await fs.copyFile(this.filePath, `${this.filePath}.corrupt-${process.pid}-${crypto.randomBytes(4).toString('hex')}.bak`)
+    } catch {}
   }
 
   save(value) {

@@ -43,7 +43,15 @@ async function request(url, { retries = 2, timeout = 30000, ...init } = {}) {
 async function getJson(url, init = {}) {
   const res = await request(url, init)
   if (!res.ok) throw new HttpError(res.status, url, await res.text().catch(() => ''))
-  return res.json()
+  const raw = await res.text()
+  const text = raw.replace(/^\uFEFF/, '').replace(/^\0+/, '').trim()
+  if (!text) throw new Error(`Сервис ${new URL(url).host} вернул пустой ответ`)
+  try {
+    return JSON.parse(text)
+  } catch (error) {
+    const preview = text.slice(0, 160).replace(/[\r\n\t\0]/g, ' ')
+    throw new Error(`Сервис ${new URL(url).host} вернул некорректный JSON: ${preview || 'пустой ответ'}`)
+  }
 }
 
 const postJson = (url, body) =>

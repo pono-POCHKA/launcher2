@@ -4,6 +4,7 @@ const { EventEmitter } = require('node:events')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const crypto = require('node:crypto')
+const { readJsonFile } = require('./json-safe.cjs')
 
 const DEVICE_CODE_URL = 'https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode'
 const TOKEN_URL = 'https://login.microsoftonline.com/consumers/oauth2/v2.0/token'
@@ -178,14 +179,11 @@ class MicrosoftAuth extends EventEmitter {
   }
 
   async _readStore() {
-    try {
-      const store = JSON.parse(await fs.readFile(this.filePath, 'utf8'))
-      if (store.schemaVersion !== 1 || !Array.isArray(store.accounts)) throw new Error('Invalid Microsoft account store')
-      return store
-    } catch (error) {
-      if (error.code === 'ENOENT') return { schemaVersion: 1, accounts: [] }
-      throw error
+    const store = await readJsonFile(this.filePath, null, { label: 'хранилище Microsoft-аккаунтов' })
+    if (store) {
+      if (store.schemaVersion === 1 && Array.isArray(store.accounts)) return store
     }
+    return { schemaVersion: 1, accounts: [] }
   }
 
   async _writeStore(store) {

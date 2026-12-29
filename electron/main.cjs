@@ -154,11 +154,15 @@ async function syncProfileSettings(config, profileId = config.activeProfileId) {
     if (Buffer.byteLength(raw, 'utf8') > 2 * 1024 * 1024) {
       throw new Error('Существующий launcher-profile.json превышает лимит 2 MiB')
     }
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Существующий launcher-profile.json имеет неверный формат')
+    try {
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, '').replace(/^\0+/, '').trim())
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Неверный формат JSON')
+      existing = parsed
+    } catch {
+      const backup = `${destination}.corrupt-${process.pid}.${crypto.randomBytes(4).toString('hex')}.bak`
+      await fsp.copyFile(destination, backup).catch(() => {})
+      existing = {}
     }
-    existing = parsed
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
   }

@@ -78,7 +78,7 @@ async function inspectPack(filePath) {
       if (entry.fileName === 'modrinth.index.json') {
         readEntry(zip, entry, MAX_MANIFEST_BYTES).then((buffer) => {
           try {
-            manifest = JSON.parse(buffer.toString('utf8'))
+            manifest = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, '').replace(/^\0+/, '').trim())
             zip.readEntry()
           } catch (error) {
             fail(new Error(`Некорректный modrinth.index.json: ${error.message}`))

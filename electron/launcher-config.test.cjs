@@ -38,6 +38,14 @@ async function main() {
     assert.equal('javaPath' in imported.serverConfigs['play.example.net'], false)
     assert.equal(imported.presets.default, 'Performance Preset')
 
+    const corruptPath = path.join(directory, 'corrupt.json')
+    await fs.writeFile(corruptPath, '\0\0Unexpected token ??', 'utf8')
+    const corruptStore = new LauncherConfigStore(corruptPath)
+    const recovered = await corruptStore.read()
+    assert.equal(recovered.activeProfileId, 'default')
+    const backups = (await fs.readdir(directory)).filter((name) => name.startsWith('corrupt.json.corrupt-'))
+    assert.equal(backups.length, 1)
+
     assert.throws(() => store.save({ ...saved, activeProfileId: 'missing' }), /Активный профиль отсутствует/)
   } finally {
     await fs.rm(directory, { recursive: true, force: true })

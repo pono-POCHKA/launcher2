@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
-const { downloadFile } = require('./http.cjs')
+const { downloadFile, getJson } = require('./http.cjs')
 
 async function main() {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'red-launcher-download-'))
@@ -33,6 +33,15 @@ async function main() {
       /Размер файла не совпадает/
     )
     await assert.rejects(fs.access(invalid), { code: 'ENOENT' })
+
+    global.fetch = async () => new Response('\0\0not-json', {
+      status: 200,
+      headers: { 'content-type': 'text/html' }
+    })
+    await assert.rejects(
+      getJson('https://example.test/bad-json'),
+      /вернул некорректный JSON/
+    )
   } finally {
     global.fetch = originalFetch
     await fs.rm(directory, { recursive: true, force: true })
